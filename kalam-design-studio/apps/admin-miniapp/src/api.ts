@@ -100,6 +100,7 @@ export type EngagementShowcaseCard = {
 export type EngagementShowcase = { showcaseId: string; name: string; cards: EngagementShowcaseCard[]; updatedAt?: number };
 export type EngagementPersona = { characterId: "kamran" | "tara"; name: string; instruction: string };
 export type EngagementInboxItem = {
+  sourceApp?: "studio" | "tazesystem";
   eventId: string;
   platform: string;
   accountId: string;
@@ -1778,8 +1779,10 @@ export async function replyEngagementInbox(
   telegramInitData: string | undefined,
   eventId: string,
   text: string,
+  requestId = crypto.randomUUID(),
 ) {
   return gatewayForm("/engagement/reply", telegramInitData, {
+    requestId,
     eventId,
     text,
   }) as Promise<

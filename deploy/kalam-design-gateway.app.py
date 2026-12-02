@@ -30,6 +30,9 @@ import shutil
 import subprocess
 import sys
 import threading
+_TAZE_BRIDGE_CONTEXT = threading.local()
+_TAZE_BRIDGE = None
+_TAZE_BRIDGE_LOCK = threading.Lock()
 import traceback
 import time
 from socketserver import ThreadingMixIn
@@ -5891,6 +5894,9 @@ def engagement_merge_save(records: object) -> None:
         merged = {str(item.get("eventId")): item for item in existing if isinstance(item, dict) and item.get("eventId")}
         for item in incoming:
             if isinstance(item, dict) and item.get("eventId"):
+                if item.get("direction") == "outgoing" and str(item["eventId"]) not in merged and not item.get("sourceApp") and managed_instagram_bridge():
+                    item["sourceApp"] = "studio"
+                    item["providerMessageId"] = getattr(_TAZE_BRIDGE_CONTEXT, "last_mid", "")
                 merged[str(item["eventId"])] = item
         # Keep a generous durable history. The UI still pages it in bounded
         # cursor requests, while media bytes are mirrored to S3 separately.
@@ -6338,7 +6344,8 @@ def public_engagement_connection(connection: dict) -> dict:
         "name": str(connection.get("name", "")),
         "baseUrl": str(connection.get("baseUrl", "")),
         "active": bool(connection.get("active", True)),
-        "hasApiKey": bool(connection.get("apiKey")),
+        "hasApiKey": bool(connection.get("apiKey") or connection.get("managed")),
+        "managed": bool(connection.get("managed")),
         "createdAt": int(connection.get("createdAt", 0) or 0),
     }
 
@@ -6453,7 +6460,38 @@ def engagement_queue_post_previews(config: dict, selected_accounts: set[str] | N
         engagement_save(ENGAGEMENT_CONFIG_FILE, config)
 
 
+def managed_instagram_bridge():
+    global _TAZE_BRIDGE
+    url = os.environ.get("KALAM_TAZE_INSTAGRAM_URL", "").strip()
+    token = os.environ.get("KALAM_TAZE_INSTAGRAM_TOKEN", "").strip()
+    if not url or not token:
+        return None
+    with _TAZE_BRIDGE_LOCK:
+        if _TAZE_BRIDGE is None:
+            module_path = Path(__file__).with_name("kalam-instagram-bridge.py")
+            spec = importlib.util.spec_from_file_location("kalam_instagram_bridge", module_path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            def ingest(envelope):
+                raw = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+                status = []
+                ingest_box_webhook({"REQUEST_METHOD": "POST", "CONTENT_LENGTH": str(len(raw)),
+                                   "wsgi.input": io.BytesIO(raw), "kalam.bridge_verified": True},
+                                  lambda value, headers: status.append(value))
+                if not status or not status[0].startswith("200"):
+                    raise RuntimeError("Central inbox ingestion failed")
+            _TAZE_BRIDGE = module.Bridge(url, token, ENGAGEMENT_DIR, engagement_config,
+                lambda config: engagement_save(ENGAGEMENT_CONFIG_FILE, config), ingest,
+                lambda: engagement_load(ENGAGEMENT_INBOX_FILE, []))
+        return _TAZE_BRIDGE
+
+
 def engagement_box_request(path: str, method: str = "GET", payload: dict | None = None, connection: dict | None = None) -> dict:
+    bridge = managed_instagram_bridge()
+    if bridge:
+        result = bridge.operation(path, method, payload, getattr(_TAZE_BRIDGE_CONTEXT, "scope", ""))
+        _TAZE_BRIDGE_CONTEXT.last_mid = str((result.get("data") or {}).get("message_id") or result.get("message_id") or "")
+        return result
     api_key = str((connection or {}).get("apiKey") or BOXAPI_API_KEY)
     base_url = str((connection or {}).get("baseUrl") or BOXAPI_BASE_URL).rstrip("/")
     if not api_key:
@@ -6516,6 +6554,19 @@ def upload_engagement_rule_attachment(form: cgi.FieldStorage, user: dict) -> dic
 def engagement_accounts(form: cgi.FieldStorage, user: dict) -> dict:
     require_owner(user)
     action = form.getfirst("action", "list")
+    bridge = managed_instagram_bridge()
+    if bridge:
+        if action == "connect-url":
+            status = bridge.request("bridge_accounts")
+            return {"connectUrl": status["connectionsUrl"], "configured": True}
+        if action in {"list", "sync"}:
+            bridge.accounts()
+            config = engagement_config()
+            return {"connections": [public_engagement_connection(c) for c in config["connections"]],
+                    "accounts": config["accounts"], "configured": True, "webhookConfigured": True,
+                    "club": config.get("club", {})}
+        if action in {"save-connection", "delete-connection"}:
+            raise ClientError("Manage shared Instagram connections in TazeSystem settings.")
     config = engagement_config()
     connections = config["connections"]
     if action == "list":
@@ -7408,6 +7459,8 @@ def engagement_require_instagram_text_limit(text: str, label: str = "متن پا
 
 def engagement_reply(form: cgi.FieldStorage, user: dict) -> dict:
     event_id = form.getfirst("eventId", "").strip()
+    _TAZE_BRIDGE_CONTEXT.scope = "manual:" + (form.getfirst("requestId", "").strip() or str(uuid.uuid4()))
+    _TAZE_BRIDGE_CONTEXT.last_mid = ""
     text = form.getfirst("text", "").strip()
     if not event_id or not text:
         raise ClientError("متن پاسخ و پیام مقصد الزامی هستند.")
@@ -7430,7 +7483,10 @@ def engagement_reply(form: cgi.FieldStorage, user: dict) -> dict:
         engagement_box_request("/service/actions/reply_comment", "POST", {"account_id": remote_account_id, "comment_id": comment_id, "message": text}, connection)
     else:
         engagement_box_request("/service/actions/send_message", "POST", {"account_id": remote_account_id, "recipient_id": str(source["senderId"]), "message": text}, connection)
-    outgoing = {"eventId": str(uuid.uuid4()), "platform": "instagram", "accountId": source.get("accountId", ""), "eventType": "comment" if engagement_is_comment(source) else source.get("eventType", "messaging"), "senderId": source.get("senderId", ""), "senderName": "پاسخ ادمین", "senderUsername": source.get("senderUsername", ""), "direction": "outgoing", "parentEventId": source.get("eventId", ""), "text": text, "receivedAt": int(time.time()), "receivedAtMs": int(time.time() * 1000), "status": "sent", "mediaId": source.get("mediaId", ""), "mediaType": source.get("mediaType", ""), "mediaThumbnail": source.get("mediaThumbnail", ""), "mediaUrl": source.get("mediaUrl", ""), "storyContext": source.get("storyContext", "")}
+    outgoing_id = str(uuid.uuid4())
+    if managed_instagram_bridge():
+        outgoing_id = "studio:" + hashlib.sha256((_TAZE_BRIDGE_CONTEXT.scope + ":" + event_id + ":" + text).encode("utf-8")).hexdigest()
+    outgoing = {"eventId": outgoing_id, "platform": "instagram", "accountId": source.get("accountId", ""), "eventType": "comment" if engagement_is_comment(source) else source.get("eventType", "messaging"), "senderId": source.get("senderId", ""), "senderName": "پاسخ ادمین", "senderUsername": source.get("senderUsername", ""), "direction": "outgoing", "parentEventId": source.get("eventId", ""), "text": text, "receivedAt": int(time.time()), "receivedAtMs": int(time.time() * 1000), "status": "sent", "mediaId": source.get("mediaId", ""), "mediaType": source.get("mediaType", ""), "mediaThumbnail": source.get("mediaThumbnail", ""), "mediaUrl": source.get("mediaUrl", ""), "storyContext": source.get("storyContext", "")}
     source["status"] = "replied"
     items.append(outgoing)
     engagement_merge_save(items)
@@ -8377,6 +8433,8 @@ def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: 
     ]
     cooldown_hit = False
     for rule, continuation in [*matched_rules, *continuation_rules]:
+        _TAZE_BRIDGE_CONTEXT.scope = "auto:" + source_id + ":" + str(rule.get("ruleId") or "")
+        _TAZE_BRIDGE_CONTEXT.last_mid = ""
         actions = engagement_rule_actions(rule)
         if not actions:
             continue
@@ -8545,7 +8603,8 @@ def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: 
 
 def ingest_box_webhook(environ: dict, start_response) -> list[bytes]:
     secret = urllib.parse.parse_qs(environ.get("QUERY_STRING", "")).get("secret", [""])[0] or environ.get("HTTP_X_KALAM_BOXAPI_SECRET", "")
-    if not BOXAPI_WEBHOOK_SECRET or not hmac.compare_digest(secret, BOXAPI_WEBHOOK_SECRET):
+    trusted_bridge = environ.get("kalam.bridge_verified") is True
+    if not trusted_bridge and (not BOXAPI_WEBHOOK_SECRET or not hmac.compare_digest(secret, BOXAPI_WEBHOOK_SECRET)):
         return json_response(start_response, HTTPStatus.FORBIDDEN, {"error": "forbidden"})
     try:
         length = int(environ.get("CONTENT_LENGTH") or 0)
@@ -8611,7 +8670,10 @@ def ingest_box_webhook(environ: dict, start_response) -> list[bytes]:
             # connected Instagram account. Treat those as outgoing and keep
             # the recipient as the conversation participant; otherwise they
             # were incorrectly stored as a new inbound customer message.
-            is_outgoing_event = bool(own_remote_id and (sender == own_remote_id or str(comment_from.get("id") or "") == own_remote_id))
+            taze = body.get("_taze", {}) if trusted_bridge else {}
+            is_outgoing_event = taze.get("direction") == "outgoing" if taze else bool(own_remote_id and (sender == own_remote_id or str(comment_from.get("id") or "") == own_remote_id))
+            if taze.get("text"):
+                text = str(taze["text"])
             conversation_sender = recipient_id if is_outgoing_event and recipient_id else sender
             profile = data.get("profile") if isinstance(data.get("profile"), dict) else (data.get("user") if isinstance(data.get("user"), dict) else (data.get("result") if isinstance(data.get("result"), dict) else (data.get("sender") if isinstance(data.get("sender"), dict) else (sender_object or (comment_from if isinstance(comment_from, dict) else data)))))
             sender_name = str(profile.get("name") or profile.get("full_name") or profile.get("fullName") or "") if isinstance(profile, dict) else ""
@@ -8643,6 +8705,10 @@ def ingest_box_webhook(environ: dict, start_response) -> list[bytes]:
             # the bounded background queue after this callback returns.
             queue_engagement_item_media(records[event_id])
             current = records[event_id]
+            if taze:
+                current["sourceApp"] = taze.get("sourceApp") or ""
+                current["centralRecordId"] = taze.get("recordId") or ""
+                current["providerMessageId"] = taze.get("providerMessageId") or ""
             # Normally each provider event is seen once. If a rule was saved
             # after the event arrived, or a transient provider error occurred,
             # retry only while the source is still pending; successful replies
@@ -10866,6 +10932,8 @@ def manage_video_projects(path: str, form: cgi.FieldStorage, user: dict):
 
 
 def app(environ, start_response):
+    _TAZE_BRIDGE_CONTEXT.scope = ""
+    _TAZE_BRIDGE_CONTEXT.last_mid = ""
     path = environ.get("PATH_INFO", "")
     method = environ.get("REQUEST_METHOD", "GET")
     if method == "GET" and path == "/healthz":
@@ -11228,6 +11296,11 @@ class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
     """Do not let one slow publication block status and retry requests."""
 
     daemon_threads = True
+
+
+# Transport is opt-in; importing without its environment preserves legacy behavior.
+if os.environ.get("KALAM_TAZE_INSTAGRAM_URL") and os.environ.get("KALAM_TAZE_INSTAGRAM_TOKEN"):
+    managed_instagram_bridge().start()
 
 
 if __name__ == "__main__":

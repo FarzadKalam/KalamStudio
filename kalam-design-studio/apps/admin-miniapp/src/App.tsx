@@ -2531,7 +2531,7 @@ function EngagementComments({
                   )}
                   {item.direction === "outgoing" ? <b>کلام تازه</b> : identity.username ? <a className="instagram-profile-link" href={`https://www.instagram.com/${encodeURIComponent(identity.username)}/`} rel="noreferrer" target="_blank">{identity.label}</a> : <b>{identity.label}</b>}
                   {item.direction === "outgoing" && (
-                    <span className="outgoing-badge">از طرف ما</span>
+                    <span className="outgoing-badge">{item.sourceApp === "tazesystem" ? "ارسال از تازه سیستم" : "ارسال از استودیو کلام تازه"}</span>
                   )}
                   {automatic && (
                     <span className="auto-reply-badge">پاسخ خودکار</span>
@@ -3197,7 +3197,7 @@ function EngagementMessenger({
                 <EngagementMessageButton item={item} />
                 <EngagementMessageMedia item={item} />
                 <span className="message-meta">
-                  {item.direction === "outgoing" && <b>از طرف ما</b>}
+                  {item.direction === "outgoing" && <b>{item.sourceApp === "tazesystem" ? "ارسال از تازه سیستم" : "ارسال از استودیو کلام تازه"}</b>}
                   {automatic && <i>پاسخ خودکار</i>}
                   <time>{formatEngagementTime(item.receivedAt)}</time>
                 </span>
@@ -5555,6 +5555,7 @@ function App() {
   const [ruleAttachmentUploads, setRuleAttachmentUploads] = useState<PublishUploadItem[]>([]);
   const [selectedInboxEventId, setSelectedInboxEventId] = useState("");
   const [engagementReplyText, setEngagementReplyText] = useState("");
+  const pendingEngagementReply = useRef<{eventId: string; text: string; key: string} | null>(null);
   const [engagementReplyBusy, setEngagementReplyBusy] = useState(false);
   const [engagementKnowledge, setEngagementKnowledge] =
     useState<EngagementKnowledge>({
@@ -8638,6 +8639,10 @@ function App() {
     text = engagementReplyText,
   ) {
     if (!eventId || !text.trim()) return;
+    const previous = pendingEngagementReply.current;
+    const pending = previous?.eventId === eventId && previous.text === text.trim()
+      ? previous : {eventId, text: text.trim(), key: crypto.randomUUID()};
+    pendingEngagementReply.current = pending;
     setEngagementReplyBusy(true);
     setEngagementError("");
     try {
@@ -8645,6 +8650,7 @@ function App() {
         telegram?.initData,
         eventId,
         text.trim(),
+        pending.key,
       );
       if (!result) return;
       setEngagementInbox((current) =>
@@ -8654,6 +8660,7 @@ function App() {
           )
           .concat(result.item),
       );
+      pendingEngagementReply.current = null;
       setEngagementReplyText("");
     } catch (error) {
       setEngagementError(

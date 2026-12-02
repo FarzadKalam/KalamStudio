@@ -49,6 +49,9 @@ jobs:
       - name: Run backend regression tests
         run: python -m unittest discover -s deploy/tests -p 'test_*.py'
 
+      - name: Managed Instagram bridge regressions
+        run: python deploy/test_kalam_instagram_bridge.py
+
       - name: Run carousel visual isolation tests
         run: npm --prefix kalam-design-studio/apps/admin-miniapp test
 

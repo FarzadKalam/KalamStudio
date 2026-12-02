@@ -17,6 +17,9 @@ rollback() {
     cp -a "$backup/worker.py" "$gateway_dir/worker.py"
     cp -a "$backup/video_worker.py" "$gateway_dir/video_worker.py"
     cp -a "$backup/video_prompt.py" "$gateway_dir/video_prompt.py"
+    if [[ -f "$backup/kalam-instagram-bridge.py" ]]; then
+      cp -a "$backup/kalam-instagram-bridge.py" "$gateway_dir/kalam-instagram-bridge.py"
+    fi
   fi
   if [[ -f "$backup/image-base.txt" ]]; then
     install -o kalam-design -g kalam-design -m 0640 "$backup/image-base.txt" /var/lib/kalam-design/prompts/image-base.txt
@@ -47,12 +50,16 @@ python3 -m py_compile \
   "$stage/kalam-video-worker.py" \
   "$stage/kalam-video-prompt.py"
 nginx -t
+python3 -m py_compile "$stage/kalam-instagram-bridge.py"
 
 mkdir -p "$backup" "$web_release"
 cp -a "$gateway_dir/app.py" "$backup/app.py"
 cp -a "$gateway_dir/worker.py" "$backup/worker.py"
 cp -a "$gateway_dir/video_worker.py" "$backup/video_worker.py"
 cp -a "$gateway_dir/video_prompt.py" "$backup/video_prompt.py"
+if [[ -f "$gateway_dir/kalam-instagram-bridge.py" ]]; then
+  cp -a "$gateway_dir/kalam-instagram-bridge.py" "$backup/kalam-instagram-bridge.py"
+fi
 cp -a /var/lib/kalam-design/prompts/image-base.txt "$backup/image-base.txt"
 cp -a /var/lib/kalam-design/prompts/templates/news_story.txt "$backup/news_story.txt"
 if [[ -f /var/lib/kalam-design/prompts/templates/news_post.txt ]]; then
@@ -67,6 +74,7 @@ find "$web_release" -type d -exec chmod 0755 {} +
 find "$web_release" -type f -exec chmod 0644 {} +
 
 install -o root -g root -m 0755 "$stage/kalam-design-gateway.app.py" "$gateway_dir/app.py"
+install -o root -g root -m 0644 "$stage/kalam-instagram-bridge.py" "$gateway_dir/kalam-instagram-bridge.py"
 install -o root -g root -m 0755 "$stage/kalam-design-worker.py" "$gateway_dir/worker.py"
 install -o root -g kalam-design -m 0640 "$stage/kalam-video-worker.py" "$gateway_dir/video_worker.py"
 install -o root -g kalam-design -m 0640 "$stage/kalam-video-prompt.py" "$gateway_dir/video_prompt.py"
