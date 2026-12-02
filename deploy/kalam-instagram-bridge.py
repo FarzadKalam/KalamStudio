@@ -151,7 +151,7 @@ class Bridge:
             checked_at = 0
             while True:
                 try:
-                    if time.time() - checked_at > 3600:
+                    if time.time() - checked_at > 60:
                         self.accounts()
                         checked_at = time.time()
                     self.poll_once()
