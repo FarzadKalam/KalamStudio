@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      configure_instagram_only:
+        description: 'Configure the existing deployed Instagram bridge without rebuilding Studio'
+        type: boolean
+        default: false
 
 concurrency:
   group: kalam-studio-production
@@ -15,6 +20,7 @@ permissions:
 
 jobs:
   build:
+    if: ${{ !inputs.configure_instagram_only }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -79,3 +85,19 @@ jobs:
           ssh-keyscan -p "$DEPLOY_PORT" "$DEPLOY_HOST" >> "$HOME/.ssh/known_hosts"
           export DEPLOY_KEY_FILE="$HOME/.ssh/kalam-studio"
           bash deploy/ci-deploy-studio.sh ".release/studio-${GITHUB_SHA}" "studio-${GITHUB_SHA}"
+
+  configure_instagram:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.configure_instagram_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure scoped Instagram transport and verify gateway health
+        env:
+          DEPLOY_HOST: ${{ secrets.KALAM_STUDIO_SSH_HOST }}
+          DEPLOY_PORT: ${{ secrets.KALAM_STUDIO_SSH_PORT || '2244' }}
+          DEPLOY_USER: ${{ secrets.KALAM_STUDIO_SSH_USER || 'root' }}
+          KALAM_STUDIO_SSH_KEY: ${{ secrets.KALAM_STUDIO_SSH_KEY }}
+          KALAM_TAZE_INSTAGRAM_URL: ${{ vars.KALAM_TAZE_INSTAGRAM_URL }}
+          KALAM_TAZE_INSTAGRAM_TOKEN: ${{ secrets.KALAM_TAZE_INSTAGRAM_TOKEN }}
+        run: python3 deploy/configure-instagram-bridge.py
