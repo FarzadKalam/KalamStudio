@@ -1779,7 +1779,7 @@ export async function replyEngagementInbox(
   telegramInitData: string | undefined,
   eventId: string,
   text: string,
-  requestId = crypto.randomUUID(),
+  requestId: string = crypto.randomUUID(),
 ) {
   return gatewayForm("/engagement/reply", telegramInitData, {
     requestId,
