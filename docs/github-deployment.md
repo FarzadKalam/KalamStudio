@@ -13,6 +13,11 @@
 
 ## پل اینستاگرام تازه سیستم — ۲۰۲۶-۱۲-۰۳
 
-رابط 0.4.0 و فایل انتقال با [اجرای موفق انتشار](https://github.com/FarzadKalam/KalamStudio/actions/runs/46979651880) نصب شدند. مجوز محدود سه پیج از سازمان kalamapp در [اجرای تنظیم پل](https://github.com/FarzadKalam/KalamStudio/actions/runs/46988306318) ثبت شد؛ [به‌روزرسانی نهایی انتقال](https://github.com/FarzadKalam/KalamStudio/actions/runs/46989335558) نیز با تأیید سلامت دروازه موفق بود. پلن BoxAPI فعلاً فعال نیست؛ اجرای واقعی پاسخ‌ها پس از تأمین اعتبار باید با پیام واقعی بررسی شود.
+رابط 0.4.0 و فایل انتقال با [اجرای موفق انتشار](https://github.com/FarzadKalam/KalamStudio/actions/runs/46979651880) نصب شدند. مجوز محدود سه پیج از سازمان kalamapp در [اجرای تنظیم پل](https://github.com/FarzadKalam/KalamStudio/actions/runs/46988306318) ثبت شد؛ [به‌روزرسانی نهایی انتقال](https://github.com/FarzadKalam/KalamStudio/actions/runs/46989335558) نیز با تأیید سلامت دروازه موفق بود. در بررسی زندهٔ ۲۰۲۶-۱۲-۰۳، پلن BoxAPI فعال و هر سه پیج مجاز فعال بودند؛ ظرفیت ۴ و مصرف ۳ تأیید شد.
 
 برای تغییر کلید محدود، Secret با نام KALAM_TAZE_INSTAGRAM_TOKEN و متغیر KALAM_TAZE_INSTAGRAM_URL در مخزن تنظیم می‌شوند. همان workflow موجود با ورودی configure_instagram_only=true، تنظیم امن و فایل انتقال را با پشتیبان و امکان بازگشت نصب و فقط سرویس gateway را بازراه‌اندازی می‌کند؛ build رابط اجرا نمی‌شود. کلید مرکزی BoxAPI در این مسیر منتقل نمی‌شود. فایل امن /etc/kalam-design/taze-instagram.env را در Git ثبت نکنید.
+
+
+## رابط اتصال مدیریت‌شده — 0.4.1، ۲۰۲۶-۱۲-۰۳
+
+[بیلد، آزمون و استقرار نسخهٔ 0.4.1](https://github.com/FarzadKalam/KalamStudio/actions/runs/47004295071) موفق بود. توکن محدود از قبل روی سرور ثبت است؛ در حالت managed فرم کلید BoxAPI مخفی و پیوند اتصالات همان دامنهٔ سازمان نمایش داده می‌شود. نشان مبدأ فقط روی پاسخ‌های تازه سیستم دیده می‌شود. منطق پاسخ هوشمند استودیو فعال باقی مانده است.
