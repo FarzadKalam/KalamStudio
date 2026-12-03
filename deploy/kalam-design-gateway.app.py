@@ -6346,6 +6346,7 @@ def public_engagement_connection(connection: dict) -> dict:
         "active": bool(connection.get("active", True)),
         "hasApiKey": bool(connection.get("apiKey") or connection.get("managed")),
         "managed": bool(connection.get("managed")),
+        "connectionsUrl": str(connection.get("connectionsUrl", "")),
         "createdAt": int(connection.get("createdAt", 0) or 0),
     }
 

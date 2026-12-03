@@ -52,7 +52,7 @@ class Bridge:
             connection_id = str(old.get("connectionId") or "tazesystem")
             # Preserve IDs used by saved rules, news subjects, and inbox records.
             connections.setdefault(connection_id, {"connectionId": connection_id, "name": "اتصال تازه سیستم", "active": True})
-            connections[connection_id] = {**connections[connection_id], "managed": True, "hasApiKey": True}
+            connections[connection_id] = {**connections[connection_id], "managed": True, "hasApiKey": True, "connectionsUrl": result.get("connectionsUrl", "")}
             managed.append({**old, "id": old.get("id") or connection_id + ":" + remote_id,
                             "remoteAccountId": remote_id, "connectionId": connection_id,
                             "instagramUserId": row.get("instagram_user_id", ""), "username": row.get("username", ""),

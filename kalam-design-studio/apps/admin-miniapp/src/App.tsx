@@ -2530,9 +2530,7 @@ function EngagementComments({
                     />
                   )}
                   {item.direction === "outgoing" ? <b>کلام تازه</b> : identity.username ? <a className="instagram-profile-link" href={`https://www.instagram.com/${encodeURIComponent(identity.username)}/`} rel="noreferrer" target="_blank">{identity.label}</a> : <b>{identity.label}</b>}
-                  {item.direction === "outgoing" && (
-                    <span className="outgoing-badge">{item.sourceApp === "tazesystem" ? "ارسال از تازه سیستم" : "ارسال از استودیو کلام تازه"}</span>
-                  )}
+                  {item.direction === "outgoing" && item.sourceApp === "tazesystem" && <span className="outgoing-badge">ارسال از تازه سیستم</span>}
                   {automatic && (
                     <span className="auto-reply-badge">پاسخ خودکار</span>
                   )}
@@ -3197,7 +3195,7 @@ function EngagementMessenger({
                 <EngagementMessageButton item={item} />
                 <EngagementMessageMedia item={item} />
                 <span className="message-meta">
-                  {item.direction === "outgoing" && <b>{item.sourceApp === "tazesystem" ? "ارسال از تازه سیستم" : "ارسال از استودیو کلام تازه"}</b>}
+                  {item.direction === "outgoing" && item.sourceApp === "tazesystem" && <b>ارسال از تازه سیستم</b>}
                   {automatic && <i>پاسخ خودکار</i>}
                   <time>{formatEngagementTime(item.receivedAt)}</time>
                 </span>
@@ -15622,12 +15620,13 @@ function App() {
                   <div className="connection-list">{engagementShowcases.length === 0 ? <p className="hint">هنوز ویترینی ذخیره نشده است.</p> : engagementShowcases.map((showcase) => <article key={showcase.showcaseId}><button onClick={() => setEditingShowcase(showcase)} type="button"><b>{showcase.name}</b><small>{toPersianDigits(String(showcase.cards.length))} کارت</small></button><button className="link-button" onClick={() => void manageEngagementShowcases(telegram?.initData, "delete", showcase).then((result) => result?.showcases && setEngagementShowcases(result.showcases))} type="button">حذف</button></article>)}</div>
                 </section>
                 {editingShowcase && <section className="showcase-buttons-workbench"><h3>دکمه‌های کارت‌های ویترین</h3><p className="hint">برای هر کارت حداکثر سه دکمهٔ مستقل تعریف کنید؛ تغییرات همراه با ذخیرهٔ ویترین ثبت می‌شوند.</p>{editingShowcase.cards.map((card, index) => <article key={card.cardId}><b>کارت {toPersianDigits(String(index + 1))}: {card.title || "بدون عنوان"}</b><ShowcaseButtonsEditor card={card} onChange={(buttons) => setEditingShowcase({ ...editingShowcase, cards: editingShowcase.cards.map((item, itemIndex) => itemIndex === index ? { ...item, buttons } : item) })} /></article>)}</section>}
-                <h3>اتصال‌های BoxAPI</h3>
+                <h3>اتصال‌های اینستاگرام</h3>
+                {engagementConnections.some(connection => connection.managed) && <div className="engagement-panel"><b>اتصال مرکزی تازه سیستم فعال است</b><p className="hint">توکن ارتباط روی سرور استودیو ثبت شده است و نیازی به واردکردن کلید BoxAPI ندارید. فقط پیج‌هایی که در تازه سیستم برای استودیو مجاز شده‌اند، اینجا نمایش داده می‌شوند.</p></div>}
                 <p className="hint">
                   برای هر اشتراک تک‌حسابی یک اتصال بسازید. کلید API پس از ذخیره
                   پنهان می‌شود و فقط هنگام درخواست سرور استفاده خواهد شد.
                 </p>
-                <div className="connection-form">
+                {!engagementConnections.some(connection => connection.managed) && <div className="connection-form">
                   <label>
                     نام اتصال
                     <input
@@ -15673,7 +15672,7 @@ function App() {
                   >
                     افزودن اتصال امن
                   </button>
-                </div>
+                </div>}
                 <div className="connection-list">
                   {engagementConnections.map((connection) => (
                     <article
@@ -15694,11 +15693,11 @@ function App() {
                       >
                         <b>{connection.name}</b>
                         <small>
-                          {connection.hasApiKey ? "کلید ثبت شده" : "بدون کلید"}{" "}
-                          · {connection.baseUrl}
+                          {connection.managed ? "مدیریت اتصال در تازه سیستم" : connection.hasApiKey ? "کلید ثبت شده" : "بدون کلید"}{" "}
+                          {!connection.managed && <>· {connection.baseUrl}</>}
                         </small>
                       </button>
-                      <button
+                      {!connection.managed && <button
                         className="link-button"
                         onClick={() =>
                           void deleteEngagementConnection(
@@ -15708,7 +15707,7 @@ function App() {
                         type="button"
                       >
                         حذف
-                      </button>
+                      </button>}
                     </article>
                   ))}
                 </div>
@@ -15719,10 +15718,10 @@ function App() {
                       <button
                         className="primary"
                         disabled={engagementBusy}
-                        onClick={() => void openBoxConnect()}
+                        onClick={() => { const managed=engagementConnections.find(connection=>connection.connectionId===selectedEngagementConnection && connection.managed); if(managed?.connectionsUrl){const url=new URL(managed.connectionsUrl);if(url.protocol==="https:")window.open(url.toString(),"_blank","noopener,noreferrer");}else if(!managed)void openBoxConnect(); }}
                         type="button"
                       >
-                        اتصال حساب اینستاگرام
+                        {engagementConnections.some(connection=>connection.connectionId===selectedEngagementConnection && connection.managed) ? "اتصالات در تازه سیستم" : "اتصال حساب اینستاگرام"}
                       </button>
                       <button
                         className="secondary"

@@ -52,6 +52,8 @@ export type EngagementAccount = {
   syncedAt?: number;
 };
 export type EngagementConnection = {
+  managed?: boolean;
+  connectionsUrl?: string;
   connectionId: string;
   name: string;
   baseUrl: string;
