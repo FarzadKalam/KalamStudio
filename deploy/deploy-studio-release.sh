@@ -83,6 +83,10 @@ find "$web_release" -type f -exec chmod 0644 {} +
 install -o root -g root -m 0755 "$stage/kalam-design-gateway.app.py" "$gateway_dir/app.py"
 install -o root -g root -m 0644 "$stage/kalam-instagram-bridge.py" "$gateway_dir/kalam-instagram-bridge.py"
 install -o root -g root -m 0644 "$stage/kalam-ai-providers.py" "$gateway_dir/kalam-ai-providers.py"
+install -d -o kalam-design -g kalam-design -m 0700 /var/lib/kalam-design/private
+if [[ ! -e /var/lib/kalam-design/private/ai-provider-keys.sqlite3 ]]; then
+  install -o kalam-design -g kalam-design -m 0600 /dev/null /var/lib/kalam-design/private/ai-provider-keys.sqlite3
+fi
 install -o root -g root -m 0755 "$stage/kalam-design-worker.py" "$gateway_dir/worker.py"
 install -o root -g kalam-design -m 0640 "$stage/kalam-video-worker.py" "$gateway_dir/video_worker.py"
 install -o root -g kalam-design -m 0640 "$stage/kalam-video-prompt.py" "$gateway_dir/video_prompt.py"

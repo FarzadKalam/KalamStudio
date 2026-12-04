@@ -17,7 +17,6 @@ from pathlib import Path
 
 import app
 
-AVALAI_API_KEY = os.environ.get("KALAM_AVALAI_API_KEY", "")
 AVALAI_VIDEOS_URL = "https://api.avalai.ir/v1/videos"
 POLL_SECONDS = int(os.getenv("KALAM_VIDEO_POLL_SECONDS", "8"))
 MAX_POLL_SECONDS = int(os.getenv("KALAM_VIDEO_MAX_POLL_SECONDS", "1200"))
@@ -71,7 +70,7 @@ def claim() -> dict | None:
 
 def request_json(url: str, method: str = "GET", payload: dict | None = None, timeout: int = 45) -> tuple[dict, dict]:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-    headers = {"Authorization": f"Bearer {AVALAI_API_KEY}"}
+    headers = {"Authorization": f"Bearer {app.ai_provider_key('avalai')}"}
     if payload is not None:
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
@@ -100,7 +99,7 @@ def multipart_body(fields: dict[str, str], files: list[tuple[Path, str]]) -> tup
 
 def request_multipart(fields: dict[str, str], files: list[tuple[Path, str]]) -> tuple[dict, dict]:
     body, boundary = multipart_body(fields, files)
-    request = urllib.request.Request(AVALAI_VIDEOS_URL, data=body, method="POST", headers={"Authorization": f"Bearer {AVALAI_API_KEY}", "Content-Type": f"multipart/form-data; boundary={boundary}"})
+    request = urllib.request.Request(AVALAI_VIDEOS_URL, data=body, method="POST", headers={"Authorization": f"Bearer {app.ai_provider_key('avalai')}", "Content-Type": f"multipart/form-data; boundary={boundary}"})
     try:
         with urllib.request.urlopen(request, timeout=90) as response:
             return json.loads(response.read().decode("utf-8")), dict(response.headers.items())
@@ -332,7 +331,7 @@ def download_segment(record: dict, segment: dict) -> None:
     destination_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
     filename = f"segment-{int(segment['index']) + 1:02d}.mp4"
     destination = destination_dir / filename
-    request = urllib.request.Request(f"{AVALAI_VIDEOS_URL}/{segment['providerId']}/content", headers={"Authorization": f"Bearer {AVALAI_API_KEY}"})
+    request = urllib.request.Request(f"{AVALAI_VIDEOS_URL}/{segment['providerId']}/content", headers={"Authorization": f"Bearer {app.ai_provider_key('avalai')}"})
     try:
         with urllib.request.urlopen(request, timeout=180) as response:
             content = response.read(300 * 1024 * 1024)
@@ -387,7 +386,7 @@ def compose(record: dict) -> None:
 
 def process(record: dict) -> None:
     try:
-        if not AVALAI_API_KEY:
+        if not app.ai_provider_key("avalai"):
             raise RuntimeError("KALAM_AVALAI_API_KEY is missing")
         for segment in record.get("segments", []):
             if segment.get("state") == "completed" and segment.get("outputFilename"):

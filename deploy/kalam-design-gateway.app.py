@@ -1686,9 +1686,42 @@ def manage_image_model_settings(form: cgi.FieldStorage, requester: dict) -> dict
     return image_model_settings()
 
 
+def ai_provider_key_store():
+    return _AI_PROVIDERS.ProviderKeyStore(DATA_DIR / 'private' / 'ai-provider-keys.sqlite3', {
+        'avalai': AVALAI_API_KEY, 'tars': TARS_API_KEY,
+    })
+
+
+def ai_provider_key(provider: str) -> str:
+    return ai_provider_key_store().resolve(provider)
+
+
+def manage_ai_provider_keys(form, requester: dict) -> dict:
+    require_owner(requester)
+    store = ai_provider_key_store()
+    action = form.getfirst('action', '').removeprefix('provider_keys_')
+    provider = form.getfirst('provider', '')
+    try:
+        if action == 'list':
+            return store.list_providers()
+        if action == 'add':
+            store.add(provider, form.getfirst('label', ''), form.getfirst('apiKey', ''), form.getfirst('activate', '') == 'true')
+        elif action in {'activate', 'delete', 'reveal'}:
+            token = store.change(provider, form.getfirst('keyId', ''), action)
+            if action == 'reveal':
+                return {'apiKey': token}
+        else:
+            raise ValueError('اقدام مدیریت کلید معتبر نیست.')
+        return store.list_providers()
+    except ValueError as exc:
+        raise ClientError(str(exc)) from exc
+
+
 def text_model_connection(model: str) -> dict:
     try:
-        return _AI_PROVIDERS.resolve_text_connection(model, TEXT_MODELS, AVALAI_API_KEY, TARS_API_KEY)
+        provider = TEXT_MODELS.get(model, {}).get('provider', 'avalai')
+        key = ai_provider_key(provider)
+        return _AI_PROVIDERS.resolve_text_connection(model, TEXT_MODELS, key if provider == 'avalai' else '', key if provider == 'tars' else '')
     except ValueError as exc:
         raise ClientError(str(exc), HTTPStatus.SERVICE_UNAVAILABLE) from exc
 
@@ -1707,6 +1740,7 @@ def text_model_settings() -> dict:
     # legacy prompt defaults to the current economical GPT-6 model.
     if not video_prompt.startswith("tars::") and video_prompt not in {"gpt-6-luna", "gpt-6.1-terra", "gpt-6-astra"}:
         video_prompt = "gpt-6-luna"
+    availability = {provider: bool(ai_provider_key(provider)) for provider in _AI_PROVIDERS.PROVIDERS}
     return {
         "editorialModel": editorial if editorial in TEXT_MODELS else DEFAULT_EDITORIAL_TEXT_MODEL,
         "replyModel": reply if reply in TEXT_MODELS else DEFAULT_REPLY_TEXT_MODEL,
@@ -1714,11 +1748,13 @@ def text_model_settings() -> dict:
         # Keep old installations working: before this field existed, the
         # server-level video prompt model was the only choice.
         "videoPromptModel": video_prompt if video_prompt in TEXT_MODELS else (VIDEO_PROMPT_MODEL if VIDEO_PROMPT_MODEL in TEXT_MODELS else "gpt-6-luna"),
-        "models": [{**row, "available": bool(TARS_API_KEY if row.get("provider") == "tars" else AVALAI_API_KEY)} for row in TEXT_MODELS.values()],
+        "models": [{**row, "available": availability[row.get('provider', 'avalai')]} for row in TEXT_MODELS.values()],
     }
 
 
 def manage_text_model_settings(form: cgi.FieldStorage, requester: dict) -> dict:
+    if form.getfirst('action', '').startswith('provider_keys_'):
+        return manage_ai_provider_keys(form, requester)
     # Kept on the established settings endpoint so older deployments do not
     # need a routing migration; voice settings remain a separate persisted
     # document and never affect the textual-model choices.
@@ -1791,7 +1827,7 @@ def voice_model_settings() -> dict:
         voice_id = DEFAULT_VOICE_BY_ENGINE[engine_id]
     engines = []
     for engine in VOICE_ENGINES.values():
-        available = bool(AVALAI_API_KEY)
+        available = bool(ai_provider_key("avalai"))
         engines.append({**engine, "available": available})
     return {"defaultVoiceEngine": engine_id, "defaultVoice": voice_id, "engines": engines}
 
@@ -1809,7 +1845,7 @@ def transcription_model_settings() -> dict:
     selected = str(value.get("defaultTranscriptionModel", ""))
     if selected not in TRANSCRIPTION_MODELS:
         selected = DEFAULT_TRANSCRIPTION_MODEL
-    return {"defaultTranscriptionModel": selected, "models": list(TRANSCRIPTION_MODELS.values()), "available": bool(AVALAI_API_KEY)}
+    return {"defaultTranscriptionModel": selected, "models": list(TRANSCRIPTION_MODELS.values()), "available": bool(ai_provider_key("avalai"))}
 
 
 def _load_json_list(path: Path) -> list[dict]:
@@ -4102,7 +4138,7 @@ def avalai_transcribe_file(source: Path, model: str, mime_type: str) -> str:
     connection = http.client.HTTPSConnection("api.avalai.ir", timeout=20 * 60)
     try:
         connection.putrequest("POST", "/v1/audio/transcriptions")
-        connection.putheader("Authorization", f"Bearer {AVALAI_API_KEY}")
+        connection.putheader("Authorization", f"Bearer {ai_provider_key('avalai')}")
         connection.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
         connection.putheader("Content-Length", str(len(prefix) + source.stat().st_size + len(suffix)))
         connection.endheaders()
@@ -4179,7 +4215,7 @@ def schedule_transcription(job_id: str) -> None:
 
 
 def start_audio_transcription(form: cgi.FieldStorage, user: dict) -> dict:
-    if not AVALAI_API_KEY:
+    if not ai_provider_key("avalai"):
         raise ClientError("کلید AvalAI برای تبدیل صوت به متن تنظیم نشده است.", HTTPStatus.SERVICE_UNAVAILABLE)
     project = content_project_for_user(form.getfirst("contentProjectId", ""), user)
     model = form.getfirst("model", DEFAULT_TRANSCRIPTION_MODEL).strip()
@@ -6207,7 +6243,7 @@ def engagement_sales_lead_draft(form: cgi.FieldStorage, user: dict) -> dict:
 گفتگو:
 {joined}'''
     try:
-        raw = morning_ai_text(prompt, "", text_model_settings()["replyModel"]) if joined and (AVALAI_API_KEY or TARS_API_KEY) else ""
+        raw = morning_ai_text(prompt, "", text_model_settings()["replyModel"]) if joined and (ai_provider_key("avalai") or ai_provider_key("tars")) else ""
         match = re.search(r"\{.*\}", raw, flags=re.S)
         parsed = json.loads(match.group(0)) if match else {}
         if not isinstance(parsed, dict): parsed = {}
@@ -10750,14 +10786,14 @@ def _provider_error(provider: str, exc: urllib.error.HTTPError) -> ClientError:
 
 
 def avalai_speech(text: str, voice: str, instructions: str) -> tuple[bytes, str]:
-    if not AVALAI_API_KEY:
+    if not ai_provider_key("avalai"):
         raise ClientError("کلید AvalAI برای تولید صدا در Gateway تنظیم نشده است.", HTTPStatus.SERVICE_UNAVAILABLE)
     payload = {"model": "gpt-4o-mini-tts", "voice": voice, "input": text, "response_format": "mp3"}
     if instructions:
         payload["instructions"] = instructions
     request = urllib.request.Request(
         "https://api.avalai.ir/v1/audio/speech", data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Authorization": f"Bearer {AVALAI_API_KEY}", "Content-Type": "application/json"}, method="POST",
+        headers={"Authorization": f"Bearer {ai_provider_key('avalai')}", "Content-Type": "application/json"}, method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=150) as response:
@@ -10772,7 +10808,7 @@ def avalai_speech(text: str, voice: str, instructions: str) -> tuple[bytes, str]
 
 
 def gemini_speech(text: str, model: str, voice: str, instructions: str) -> tuple[bytes, str]:
-    if not AVALAI_API_KEY:
+    if not ai_provider_key("avalai"):
         raise ClientError("کلید AvalAI برای تولید صدا در Gateway تنظیم نشده است.", HTTPStatus.SERVICE_UNAVAILABLE)
     # AvalAI accepts the common audio/speech contract for provider models.  We
     # intentionally keep Gemini's model id and its voice catalog untouched;
@@ -10783,7 +10819,7 @@ def gemini_speech(text: str, model: str, voice: str, instructions: str) -> tuple
         payload["instructions"] = instructions
     request = urllib.request.Request(
         "https://api.avalai.ir/v1/audio/speech", data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Authorization": f"Bearer {AVALAI_API_KEY}", "Content-Type": "application/json"}, method="POST",
+        headers={"Authorization": f"Bearer {ai_provider_key('avalai')}", "Content-Type": "application/json"}, method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=180) as response:
@@ -11082,6 +11118,8 @@ def app(environ, start_response):
         if path == "/settings/image-model":
             return json_response(start_response, HTTPStatus.OK, manage_image_model_settings(form, telegram_user))
         if path == "/settings/text-models":
+            if form.getfirst('action', '').startswith('provider_keys_') and environ.get('HTTP_X_KALAM_PROVIDER_KEYS') != '1':
+                raise ClientError('درخواست مدیریت کلید معتبر نیست.', HTTPStatus.FORBIDDEN)
             return json_response(start_response, HTTPStatus.OK, manage_text_model_settings(form, telegram_user))
         if path == "/settings/video-assets":
             return json_response(start_response, HTTPStatus.OK, manage_video_assets(form, telegram_user))

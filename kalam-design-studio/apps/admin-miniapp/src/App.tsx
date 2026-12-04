@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import { VideoSceneEditor } from "./VideoSceneEditor";
+import { AiProviderKeysPanel } from "./AiProviderKeysPanel";
 import { changeSceneDuration, scopedTimeline, sceneDuration, videoDurations, videoSeconds } from "./video-scenes";
 import { seedNextSlide, slideNewsContract, slideVisualContract, slideVisualIssue } from "./series-visuals";
 import {
@@ -16028,6 +16029,8 @@ function App() {
         className={`card ${activeTab === "settings" ? "" : "tab-hidden"}`}
       >
         <h2>۸. موتورهای متنی</h2>
+        {activeTab === 'settings' && accessState === 'owner' && <AiProviderKeysPanel telegramInitData={telegram?.initData}
+          onChanged={() => { void refreshTextModelSettings(); void refreshVoiceModelSettings(); void refreshTranscriptionModelSettings(); }} />}
         <p className="hint">برای ویرایش خبر، پاسخ‌گویی، تحلیل و ساخت پرامپت ویدیو می‌توانید مدل مستقلی از AvalAI یا تارس انتخاب کنید. مدل‌های تارس پس از تنظیم کلید سرور قابل انتخاب‌اند.</p>
         {accessState === "owner" && textModelSettings && (
           <div className="form-grid">

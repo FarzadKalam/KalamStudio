@@ -686,6 +686,7 @@ async function gatewayForm(
   path: string,
   telegramInitData: string | undefined,
   fields: Record<string, string>,
+  headers: Record<string, string> = {},
 ) {
   const endpoint = gatewayUrl(path);
   if (!endpoint) return undefined;
@@ -696,6 +697,7 @@ async function gatewayForm(
     method: "POST",
     body,
     credentials: "same-origin",
+    headers,
   });
   if (!response.ok) {
     const detail = (await response.json().catch(() => ({}))) as {
@@ -1558,6 +1560,18 @@ export async function manageTextModels(
     analysisModel,
     videoPromptModel,
   }) as Promise<TextModelSettings | undefined>;
+}
+
+export type AiProviderKey = { id: string; label: string; masked: string; active: boolean; source: 'environment' | 'studio'; createdAt: number | null };
+export type AiProviderKeys = { providers: Array<{ id: string; label: string; keys: AiProviderKey[] }> };
+
+export async function manageAiProviderKeys(
+  telegramInitData: string | undefined,
+  action: 'list' | 'add' | 'activate' | 'delete' | 'reveal',
+  fields: Record<string, string> = {},
+) {
+  return gatewayForm('/settings/text-models', telegramInitData, { ...fields, action: `provider_keys_${action}` }, { 'X-Kalam-Provider-Keys': '1' }) as
+    Promise<(AiProviderKeys & { apiKey?: string }) | undefined>;
 }
 
 export async function manageVoiceModels(

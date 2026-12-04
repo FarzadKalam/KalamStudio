@@ -152,7 +152,7 @@ class WorkerImageEditTests(unittest.TestCase):
     def test_edit_request_sets_one_output_as_required_multipart_field(self) -> None:
         worker = load_worker()
         with (
-            mock.patch.object(worker, "AVALAI_API_KEY", "test-key"),
+            mock.patch.object(worker.app, "ai_provider_key", return_value="test-key", create=True),
             mock.patch.object(worker.urllib.request, "urlopen", return_value=FakeResponse()) as urlopen,
         ):
             worker.call_avalai_edit(

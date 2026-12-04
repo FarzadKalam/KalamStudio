@@ -25,7 +25,6 @@ import arabic_reshaper
 from bidi.algorithm import get_display
 from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageFilter, ImageOps, features
 
-AVALAI_API_KEY = os.environ.get("KALAM_AVALAI_API_KEY", "")
 AVALAI_IMAGE_URL = "https://api.avalai.ir/v1/images/generations"
 AVALAI_IMAGE_EDIT_URL = "https://api.avalai.ir/v1/images/edits"
 AVALAI_CHAT_URL = "https://api.avalai.ir/v1/chat/completions"
@@ -2152,7 +2151,7 @@ def claim_next_job() -> dict | None:
 
 
 def call_avalai(prompt: str, size: str, quality: str = "medium", model: str = "gpt-image-2.5-flare") -> dict:
-    if not AVALAI_API_KEY:
+    if not app.ai_provider_key("avalai"):
         raise RuntimeError("KALAM_AVALAI_API_KEY is not configured")
     payload = {
         "model": model,
@@ -2166,7 +2165,7 @@ def call_avalai(prompt: str, size: str, quality: str = "medium", model: str = "g
         AVALAI_IMAGE_URL,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         method="POST",
-        headers={"Authorization": f"Bearer {AVALAI_API_KEY}", "Content-Type": "application/json"},
+        headers={"Authorization": f"Bearer {app.ai_provider_key('avalai')}", "Content-Type": "application/json"},
     )
     try:
         with urllib.request.urlopen(request, timeout=180) as response:
@@ -2272,7 +2271,7 @@ def call_avalai_gemini_image(prompt: str, image: bytes, size: str, model: str) -
     style, token or content restrictions are imposed here.  The only bounded
     parameter is the editor's requested canvas aspect ratio.
     """
-    if not AVALAI_API_KEY:
+    if not app.ai_provider_key("avalai"):
         raise RuntimeError("KALAM_AVALAI_API_KEY is not configured")
     image_url = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
     payload = {
@@ -2291,7 +2290,7 @@ def call_avalai_gemini_image(prompt: str, image: bytes, size: str, model: str) -
         AVALAI_CHAT_URL,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         method="POST",
-        headers={"Authorization": f"Bearer {AVALAI_API_KEY}", "Content-Type": "application/json"},
+        headers={"Authorization": f"Bearer {app.ai_provider_key('avalai')}", "Content-Type": "application/json"},
     )
     try:
         with urllib.request.urlopen(request, timeout=240) as response:
@@ -2306,7 +2305,7 @@ def call_avalai_gemini_image(prompt: str, image: bytes, size: str, model: str) -
 def call_avalai_edit(prompt: str, image: bytes, size: str, model: str, transparent: bool = False, quality: str = "medium") -> dict:
     if model.startswith("gemini-"):
         return call_avalai_gemini_image(prompt, image, size, model)
-    if not AVALAI_API_KEY:
+    if not app.ai_provider_key("avalai"):
         raise RuntimeError("KALAM_AVALAI_API_KEY is not configured")
     boundary = f"----KalamDesign{int(time.time() * 1000)}"
     parts: list[bytes] = []
@@ -2325,7 +2324,7 @@ def call_avalai_edit(prompt: str, image: bytes, size: str, model: str, transpare
         field("background", "transparent")
         field("output_format", "png")
     parts.extend([f"--{boundary}\r\n".encode(), b'Content-Disposition: form-data; name="image"; filename="source.png"\r\n', b"Content-Type: image/png\r\n\r\n", image, b"\r\n", f"--{boundary}--\r\n".encode()])
-    request = urllib.request.Request(AVALAI_IMAGE_EDIT_URL, data=b"".join(parts), method="POST", headers={"Authorization": f"Bearer {AVALAI_API_KEY}", "Content-Type": f"multipart/form-data; boundary={boundary}"})
+    request = urllib.request.Request(AVALAI_IMAGE_EDIT_URL, data=b"".join(parts), method="POST", headers={"Authorization": f"Bearer {app.ai_provider_key('avalai')}", "Content-Type": f"multipart/form-data; boundary={boundary}"})
     try:
         with urllib.request.urlopen(request, timeout=180) as response:
             payload = json.loads(response.read().decode("utf-8"))
@@ -2649,7 +2648,7 @@ def avalai_usage(response: dict) -> dict:
                 "https://api.avalai.ir/user/v1/transactions/lookup",
                 data=json.dumps({"transaction_ids": [request_id]}).encode("utf-8"),
                 method="POST",
-                headers={"Authorization": f"Bearer {AVALAI_API_KEY}", "Content-Type": "application/json"},
+                headers={"Authorization": f"Bearer {app.ai_provider_key('avalai')}", "Content-Type": "application/json"},
             )
             with urllib.request.urlopen(lookup, timeout=15) as transaction_response:
                 transaction = json.loads(transaction_response.read().decode("utf-8"))

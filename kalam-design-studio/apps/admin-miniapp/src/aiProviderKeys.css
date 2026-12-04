@@ -1,0 +1,11 @@
+.provider-key-panel { display: grid; gap: 12px; margin-top: 20px; padding-top: 16px; border-top: 1px solid currentColor; }
+.provider-key-panel h3, .provider-key-panel h4, .provider-key-panel p { margin: 0; }
+.provider-key-toolbar, .provider-key-actions, .provider-key-reveal { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+.provider-key-toolbar label, .provider-key-reveal label { display: grid; gap: 6px; flex: 1; min-width: 180px; }
+.provider-key-row, .provider-key-add { display: grid; gap: 10px; padding: 12px; border: 1px solid #8886; border-radius: 12px; min-width: 0; }
+.provider-key-row code { overflow-wrap: anywhere; text-align: start; }
+.provider-key-panel button { min-height: 44px; }
+.provider-key-check { display: flex; align-items: center; gap: 8px; }
+.provider-key-check input { width: auto; }
+.provider-key-reveal input { width: 100%; box-sizing: border-box; }
+.provider-key-panel :is(input, select) { min-width: 0; }
