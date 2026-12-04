@@ -75,6 +75,10 @@ N8N_API_URL = os.getenv("KALAM_N8N_API_URL", "https://n8n.kalametazenews.ir/api/
 N8N_API_KEY = os.environ.get("KALAM_N8N_API_KEY", "")
 N8N_REPORTER_WORKFLOW_ID = os.getenv("KALAM_N8N_REPORTER_WORKFLOW_ID", "OHXw52fzQvoY88OS")
 AVALAI_API_KEY = os.environ.get("KALAM_AVALAI_API_KEY", "")
+TARS_API_KEY = os.environ.get("KALAM_TARS_API_KEY", "")
+_AI_SPEC = importlib.util.spec_from_file_location("kalam_ai_providers", Path(__file__).with_name("kalam-ai-providers.py"))
+_AI_PROVIDERS = importlib.util.module_from_spec(_AI_SPEC)
+_AI_SPEC.loader.exec_module(_AI_PROVIDERS)
 # All speech providers are reached through the existing AvalAI account.  It
 # exposes an OpenAI-compatible audio endpoint while keeping a single key and
 # billing surface for the studio.
@@ -451,6 +455,7 @@ TEXT_MODELS = {
         "label": "GPT-6 Astra — توانمندترین",
     },
 }
+TEXT_MODELS = _AI_PROVIDERS.extend_text_catalog(TEXT_MODELS)
 DEFAULT_EDITORIAL_TEXT_MODEL = "gpt-6.1-terra"
 DEFAULT_REPLY_TEXT_MODEL = "gpt-6-luna"
 # Analysis is deliberately separate from routine editing: it has to weigh the
@@ -924,19 +929,18 @@ def morning_prayer_values(city_id: str) -> dict:
 
 
 def morning_ai_text(prompt: str, error_context: str, model: str | None = None) -> str:
-    if not AVALAI_API_KEY:
-        raise ClientError("کلید AvalAI برای پیشنهاد معما در Gateway تنظیم نشده است.", HTTPStatus.SERVICE_UNAVAILABLE)
     selected_model = model if model in TEXT_MODELS else MORNING_RIDDLE_MODEL
-    payload = {"model": selected_model, "messages": [{"role": "user", "content": prompt}]}
+    connection = text_model_connection(selected_model)
+    provider_label = connection["label"]
+    payload = {"model": connection["model"], "messages": [{"role": "user", "content": prompt}]}
     # AvalAI's GPT-5.6 family only accepts its provider default temperature.
     # Supplying the old 0.9 value makes every reply request fail with HTTP 400.
     # Gemini supports controlled creativity, so retain it only for that family.
-    if selected_model.startswith("gemini-"):
+    if connection["model"].startswith("gemini-"):
         payload["temperature"] = 0.7
-    request = urllib.request.Request("https://api.avalai.ir/v1/chat/completions", data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), method="POST", headers={"Authorization": f"Bearer {AVALAI_API_KEY}", "Content-Type": "application/json"})
     for attempt in range(2):
         try:
-            with urllib.request.urlopen(request, timeout=45) as response:
+            with _AI_PROVIDERS.open_text_request(connection, payload, timeout=45) as response:
                 result = json.loads(response.read().decode("utf-8"))
             answer = str((((result.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip().replace("\n", " ").strip('«»"')
             if not answer:
@@ -948,12 +952,12 @@ def morning_ai_text(prompt: str, error_context: str, model: str | None = None) -
                 time.sleep(0.75)
                 continue
             if exc.code == 404:
-                raise ClientError(f"مدل متنی ({selected_model}) در AvalAI در دسترس نیست؛ تنظیم مدل سرور را بررسی کنید.", HTTPStatus.SERVICE_UNAVAILABLE) from exc
+                raise ClientError(f"مدل متنی انتخاب‌شده در {provider_label} در دسترس نیست؛ تنظیم مدل سرور را بررسی کنید.", HTTPStatus.SERVICE_UNAVAILABLE) from exc
             if exc.code in {401, 403}:
-                raise ClientError("دسترسی AvalAI برای پیشنهاد معما معتبر نیست؛ کلید سرور را بررسی کنید.", HTTPStatus.SERVICE_UNAVAILABLE) from exc
+                raise ClientError(f"دسترسی {provider_label} معتبر نیست؛ کلید سرور را بررسی کنید.", HTTPStatus.SERVICE_UNAVAILABLE) from exc
             if exc.code == 429:
-                raise ClientError("اعتبار یا ظرفیت AvalAI برای پیشنهاد معما کافی نیست؛ چند دقیقه بعد دوباره تلاش کنید.", HTTPStatus.SERVICE_UNAVAILABLE) from exc
-            raise ClientError(f"{error_context} از AvalAI ناموفق بود (HTTP {exc.code}).", HTTPStatus.SERVICE_UNAVAILABLE) from exc
+                raise ClientError(f"اعتبار یا ظرفیت {provider_label} کافی نیست؛ چند دقیقه بعد دوباره تلاش کنید.", HTTPStatus.SERVICE_UNAVAILABLE) from exc
+            raise ClientError(f"{error_context} از {provider_label} ناموفق بود (HTTP {exc.code}).", HTTPStatus.SERVICE_UNAVAILABLE) from exc
         except (urllib.error.URLError, TimeoutError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
             if attempt == 0:
                 time.sleep(0.75)
@@ -1682,6 +1686,13 @@ def manage_image_model_settings(form: cgi.FieldStorage, requester: dict) -> dict
     return image_model_settings()
 
 
+def text_model_connection(model: str) -> dict:
+    try:
+        return _AI_PROVIDERS.resolve_text_connection(model, TEXT_MODELS, AVALAI_API_KEY, TARS_API_KEY)
+    except ValueError as exc:
+        raise ClientError(str(exc), HTTPStatus.SERVICE_UNAVAILABLE) from exc
+
+
 def text_model_settings() -> dict:
     try:
         value = json.loads(TEXT_MODEL_SETTINGS_FILE.read_text(encoding="utf-8"))
@@ -1694,7 +1705,7 @@ def text_model_settings() -> dict:
     # Prompt generation used to default to Gemini (and some installations
     # persisted a GPT-5.6/Gemini choice). Keep the setting editable, but move
     # legacy prompt defaults to the current economical GPT-6 model.
-    if video_prompt not in {"gpt-6-luna", "gpt-6.1-terra", "gpt-6-astra"}:
+    if not video_prompt.startswith("tars::") and video_prompt not in {"gpt-6-luna", "gpt-6.1-terra", "gpt-6-astra"}:
         video_prompt = "gpt-6-luna"
     return {
         "editorialModel": editorial if editorial in TEXT_MODELS else DEFAULT_EDITORIAL_TEXT_MODEL,
@@ -1703,7 +1714,7 @@ def text_model_settings() -> dict:
         # Keep old installations working: before this field existed, the
         # server-level video prompt model was the only choice.
         "videoPromptModel": video_prompt if video_prompt in TEXT_MODELS else (VIDEO_PROMPT_MODEL if VIDEO_PROMPT_MODEL in TEXT_MODELS else "gpt-6-luna"),
-        "models": list(TEXT_MODELS.values()),
+        "models": [{**row, "available": bool(TARS_API_KEY if row.get("provider") == "tars" else AVALAI_API_KEY)} for row in TEXT_MODELS.values()],
     }
 
 
@@ -1752,6 +1763,9 @@ def manage_text_model_settings(form: cgi.FieldStorage, requester: dict) -> dict:
     video_prompt = form.getfirst("videoPromptModel", "").strip() or text_model_settings()["videoPromptModel"]
     if editorial not in TEXT_MODELS or reply not in TEXT_MODELS or analysis not in TEXT_MODELS or video_prompt not in TEXT_MODELS:
         raise ClientError("یکی از مدل‌های متنی انتخاب‌شده معتبر نیست.")
+    for selected in (editorial, reply, analysis, video_prompt):
+        if selected.startswith("tars::"):
+            text_model_connection(selected)
     write_json_atomic(TEXT_MODEL_SETTINGS_FILE, {
         "editorialModel": editorial,
         "replyModel": reply,
@@ -6193,7 +6207,7 @@ def engagement_sales_lead_draft(form: cgi.FieldStorage, user: dict) -> dict:
 گفتگو:
 {joined}'''
     try:
-        raw = morning_ai_text(prompt, "", text_model_settings()["replyModel"]) if joined and AVALAI_API_KEY else ""
+        raw = morning_ai_text(prompt, "", text_model_settings()["replyModel"]) if joined and (AVALAI_API_KEY or TARS_API_KEY) else ""
         match = re.search(r"\{.*\}", raw, flags=re.S)
         parsed = json.loads(match.group(0)) if match else {}
         if not isinstance(parsed, dict): parsed = {}
@@ -7675,8 +7689,7 @@ def engagement_ai_suggestion(form: cgi.FieldStorage, user: dict) -> dict:
 
 def engagement_generate_ai_suggestion(source: dict, rule_instruction: str = "", character: str = "none", records: dict[str, dict] | None = None) -> str:
     """Create a constrained reply draft; this never sends a provider message."""
-    if not AVALAI_API_KEY:
-        raise ClientError("کلید AvalAI برای پیشنهاد پاسخ تنظیم نشده است.", HTTPStatus.SERVICE_UNAVAILABLE)
+    text_model_connection(text_model_settings()["replyModel"])
     record_map = records or {}
     active_history = engagement_active_conversation_items(record_map, source) if record_map else []
     history = [item for item in active_history if str(item.get("eventId") or "") != str(source.get("eventId") or "")][-23:]
@@ -7765,8 +7778,7 @@ def engagement_bulk_reply(form: cgi.FieldStorage, user: dict) -> dict:
     if action == "prepare":
         mode = form.getfirst("mode", "thanks")
         if mode == "ai":
-            if not AVALAI_API_KEY:
-                raise ClientError("کلید AvalAI برای پیشنهاد پاسخ گروهی تنظیم نشده است.", HTTPStatus.SERVICE_UNAVAILABLE)
+            text_model_connection(text_model_settings()["replyModel"])
             instruction = form.getfirst("instruction", "").strip()[:800]
             input_rows = [{"eventId": item["eventId"], "comment": str(item.get("text") or "")[:800]} for item in sources]
             prompt = f"""برای کامنت‌های یک رسانهٔ خبری ایرانی، به هر کامنت یک پاسخ کوتاه، محترمانه و متفاوت بده.
@@ -8178,8 +8190,7 @@ def engagement_clean_instagram_reply(value: object) -> str:
 
 def engagement_ai_reply(records: dict[str, dict], source: dict, rule: dict, action: dict) -> str:
     """Generate one context-aware DM answer with a finite conversation window."""
-    if not AVALAI_API_KEY:
-        raise ClientError("کلید AvalAI برای پاسخ خودکار تنظیم نشده است.", HTTPStatus.SERVICE_UNAVAILABLE)
+    text_model_connection(text_model_settings()["replyModel"])
     config = engagement_config()
     account = next((record for record in config.get("accounts", []) if isinstance(record, dict) and engagement_account_ids_match(record.get("id"), source.get("accountId"))), {})
     # A provider can deliver several events within the same second.  Never let
@@ -10137,8 +10148,7 @@ def avalai_response_usage(response: dict, request_id: str = "", model: str = "")
 
 
 def call_video_prompt_gemini(project: dict, manifest: list[dict], assets: list[dict]) -> dict:
-    if not AVALAI_API_KEY:
-        raise ClientError("کلید مدل Gemini روی سرور تنظیم نشده است.", HTTPStatus.SERVICE_UNAVAILABLE)
+    connection = text_model_connection(text_model_settings()["videoPromptModel"])
     manifest_by_id = {str(item["referenceId"]): item for item in manifest}
     segment_contracts = []
     for index, line in enumerate(project.get("lines", [])):
@@ -10237,7 +10247,7 @@ def call_video_prompt_gemini(project: dict, manifest: list[dict], assets: list[d
     }
     # GPT-6 reasoning models reject sampling controls such as temperature;
     # their provider default is the stable path for structured prompt output.
-    if not prompt_model.startswith("gpt-6"):
+    if not connection["model"].startswith("gpt-6"):
         payload["temperature"] = 0.35
     result = None
     request_id = ""
@@ -10245,9 +10255,8 @@ def call_video_prompt_gemini(project: dict, manifest: list[dict], assets: list[d
         current_payload = dict(payload)
         if attempt:
             current_payload.pop("response_format", None)
-        request = urllib.request.Request("https://api.avalai.ir/v1/chat/completions", data=json.dumps(current_payload, ensure_ascii=False).encode("utf-8"), method="POST", headers={"Authorization": f"Bearer {AVALAI_API_KEY}", "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(request, timeout=180) as response:
+            with _AI_PROVIDERS.open_text_request(connection, current_payload, timeout=180) as response:
                 result = json.loads(response.read().decode("utf-8"))
                 request_id = str(response.headers.get("x-request-id", ""))
             break

@@ -268,7 +268,7 @@ export type TextModelSettings = {
   replyModel: string;
   analysisModel: string;
   videoPromptModel: string;
-  models: Array<{ id: string; label: string }>;
+  models: Array<{ id: string; label: string; provider?: 'avalai' | 'tars'; available?: boolean }>;
 };
 export type VoiceOption = { id: string; label: string };
 export type VoiceEngine = {

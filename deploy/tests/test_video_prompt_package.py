@@ -121,7 +121,7 @@ class VideoPromptPackageTests(unittest.TestCase):
         response = mock.MagicMock()
         response.__enter__.return_value = response
         response.read.return_value = json.dumps({"choices": [{"message": {"content": '{"segments": []}'}}]}).encode()
-        with mock.patch.object(gateway, "AVALAI_API_KEY", "test-only"), mock.patch.object(gateway, "text_model_settings", return_value={"videoPromptModel": "gpt-6"}), mock.patch.object(gateway.urllib.request, "urlopen", return_value=response) as request:
+        with mock.patch.object(gateway, "AVALAI_API_KEY", "test-only"), mock.patch.object(gateway, "text_model_settings", return_value={"videoPromptModel": "gpt-6-luna"}), mock.patch.object(gateway.urllib.request, "urlopen", return_value=response) as request:
             gateway.call_video_prompt_gemini(project, [], [])
         payload = json.loads(request.call_args.args[0].data)
         director = json.loads(payload["messages"][1]["content"][0]["text"])

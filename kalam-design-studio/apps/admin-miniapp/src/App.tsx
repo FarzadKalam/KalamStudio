@@ -16028,7 +16028,7 @@ function App() {
         className={`card ${activeTab === "settings" ? "" : "tab-hidden"}`}
       >
         <h2>۸. موتورهای متنی</h2>
-        <p className="hint">مدل ویرایش خبر، پاسخ‌گویی و ساخت پرامپت ویدیو مستقل‌اند. GPT-6 Luna اقتصادی و سریع، GPT-6.1 Terra متعادل و GPT-6 Astra توانمندترین گزینه است.</p>
+        <p className="hint">برای ویرایش خبر، پاسخ‌گویی، تحلیل و ساخت پرامپت ویدیو می‌توانید مدل مستقلی از AvalAI یا تارس انتخاب کنید. مدل‌های تارس پس از تنظیم کلید سرور قابل انتخاب‌اند.</p>
         {accessState === "owner" && textModelSettings && (
           <div className="form-grid">
             <label>
@@ -16039,7 +16039,7 @@ function App() {
                 onChange={(event) => void saveTextModels(event.target.value, textModelSettings.replyModel, textModelSettings.analysisModel)}
               >
                 {textModelSettings.models.map((model) => (
-                  <option key={model.id} value={model.id}>{model.label}</option>
+                  <option key={model.id} value={model.id} disabled={model.available === false}>{model.label}</option>
                 ))}
               </select>
             </label>
@@ -16051,7 +16051,7 @@ function App() {
                 onChange={(event) => void saveTextModels(textModelSettings.editorialModel, event.target.value, textModelSettings.analysisModel)}
               >
                 {textModelSettings.models.map((model) => (
-                  <option key={model.id} value={model.id}>{model.label}</option>
+                  <option key={model.id} value={model.id} disabled={model.available === false}>{model.label}</option>
                 ))}
               </select>
             </label>
@@ -16063,7 +16063,7 @@ function App() {
                 onChange={(event) => void saveTextModels(textModelSettings.editorialModel, textModelSettings.replyModel, event.target.value)}
               >
                 {textModelSettings.models.map((model) => (
-                  <option key={model.id} value={model.id}>{model.label}</option>
+                  <option key={model.id} value={model.id} disabled={model.available === false}>{model.label}</option>
                 ))}
               </select>
             </label>
@@ -16075,7 +16075,7 @@ function App() {
                 onChange={(event) => void saveTextModels(textModelSettings.editorialModel, textModelSettings.replyModel, textModelSettings.analysisModel, event.target.value)}
               >
                 {textModelSettings.models.map((model) => (
-                  <option key={model.id} value={model.id}>{model.label}</option>
+                  <option key={model.id} value={model.id} disabled={model.available === false}>{model.label}</option>
                 ))}
               </select>
               <small className="hint">این انتخاب فقط برای نگارش پرامپت ویدیوست؛ موتور تولید ویدیو جداگانه در فرم ویدیوساز انتخاب می‌شود.</small>
