@@ -964,7 +964,13 @@ def morning_ai_text(prompt: str, error_context: str, model: str | None = None, *
             if attempt == 0:
                 time.sleep(0.75)
                 continue
-            raise ClientError(f"{error_context} موقتاً ناموفق بود؛ دوباره تلاش کنید.", HTTPStatus.SERVICE_UNAVAILABLE) from exc
+            if isinstance(exc, (ValueError, UnicodeError)):
+                reason = "پاسخ خالی یا نامعتبر دریافت شد"
+            elif isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+                reason = "زمان دریافت پاسخ پایان یافت"
+            else:
+                reason = "ارتباط برقرار نشد"
+            raise ClientError(f"{error_context} از {provider_label}: {reason}؛ دوباره تلاش کنید.", HTTPStatus.SERVICE_UNAVAILABLE) from exc
     raise ClientError(f"{error_context} موقتاً ناموفق بود؛ دوباره تلاش کنید.", HTTPStatus.SERVICE_UNAVAILABLE)
 
 
@@ -6411,8 +6417,8 @@ def engagement_post_cache_key(account_id: object, media_id: object) -> str:
     return f"{str(account_id or '')}:{str(media_id or '')}"
 
 
-def engagement_post_preview(post: object, account_id: str) -> dict | None:
-    """Normalize one documented ``list_posts`` entry for comment cards."""
+def engagement_post_preview(post: object, account_id: str, media_kind: str = "") -> dict | None:
+    """Normalize one documented post or story card, independently of messages."""
     if not isinstance(post, dict):
         return None
     media_id = str(post.get("id") or post.get("media_id") or post.get("pk") or "")
@@ -6425,7 +6431,7 @@ def engagement_post_preview(post: object, account_id: str) -> dict | None:
     thumbnail = str(post.get("thumbnail_url") or post.get("thumbnail") or post.get("image_url") or media_url)
     return {
         "mediaId": media_id,
-        "mediaType": media_type,
+        "mediaType": media_kind or media_type,
         "mediaUrl": media_url,
         "mediaThumbnail": thumbnail,
         "mediaCaption": str(post.get("caption") or post.get("text") or "")[:8000],
@@ -6434,24 +6440,41 @@ def engagement_post_preview(post: object, account_id: str) -> dict | None:
     }
 
 
-def engagement_store_post_previews(payload: object, account_id: str) -> int:
-    """Store post/reel data delivered asynchronously by BoxAPI's webhook."""
-    candidates = payload if isinstance(payload, list) else []
-    if isinstance(payload, dict):
-        for key in ("posts", "items", "data", "media", "result"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                candidates = value
-                break
-            if isinstance(value, dict):
-                nested = value.get("posts") or value.get("items") or value.get("data")
-                if isinstance(nested, list):
-                    candidates = nested
-                    break
+def engagement_preview_candidates(payload: object, depth: int = 0) -> list:
+    """Accept the documented array and nested result/stories webhook dialects."""
+    if isinstance(payload, list):
+        return payload[:100]
+    if not isinstance(payload, dict) or depth >= 4:
+        return []
+    for key in ("posts", "stories", "items", "data", "media", "result", "response"):
+        value = payload.get(key)
+        if isinstance(value, list):
+            return value[:100]
+        if isinstance(value, dict):
+            nested = engagement_preview_candidates(value, depth + 1)
+            if nested:
+                return nested
+    return []
+
+
+def engagement_callback_account(body: dict, data: object, config: dict) -> str:
+    values = data if isinstance(data, dict) else {}
+    request = values.get("request") if isinstance(values.get("request"), dict) else {}
+    remote = str(body.get("account_id") or values.get("account_id") or request.get("account_id") or "")
+    account = next((row for row in config.get("accounts", []) if isinstance(row, dict)
+                    and remote and remote in {str(row.get("remoteAccountId") or ""), str(row.get("id") or "")}), {})
+    return str(account.get("id") or remote)
+
+
+def engagement_store_post_previews(payload: object, account_id: str, media_kind: str = "") -> int:
+    """Store card metadata separately; never create a conversation for it."""
+    if not account_id:
+        return 0
+    candidates = engagement_preview_candidates(payload)
     cache: dict = engagement_load(ENGAGEMENT_POST_CACHE_FILE, {})  # type: ignore[assignment]
     count = 0
     for raw in candidates:
-        preview = engagement_post_preview(raw, account_id)
+        preview = engagement_post_preview(raw, account_id, media_kind)
         if not preview:
             continue
         cache[engagement_post_cache_key(account_id, preview["mediaId"])] = preview
@@ -6464,15 +6487,52 @@ def engagement_store_post_previews(payload: object, account_id: str) -> int:
     return count
 
 
-def engagement_apply_post_preview(item: dict) -> None:
+def engagement_historical_previews(entries: list[dict], config: dict) -> dict:
+    """Read old metadata without rewriting history or running any reply rule."""
+    cache = engagement_load(ENGAGEMENT_POST_CACHE_FILE, {})
+    latest: dict[tuple[str, str], dict] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("eventType") or "").lower().removeprefix("action.")
+        if kind not in {"list_stories", "list_posts", "list_story", "list_post"}:
+            continue
+        raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
+        body = raw.get("body", raw)
+        if not isinstance(body, dict):
+            continue
+        if not engagement_preview_candidates(body.get("data", body)):
+            continue
+        account = engagement_callback_account(body, body.get("data", body), config) or str(item.get("accountId") or "")
+        key = (account, "story" if "stor" in kind else "post")
+        if account and int(item.get("receivedAt") or 0) >= int(latest.get(key, {}).get("receivedAt") or 0):
+            latest[key] = item
+    for (account, kind), item in latest.items():
+        raw = item.get("raw") or {}
+        body = raw.get("body", raw)
+        for candidate in engagement_preview_candidates(body.get("data", body)):
+            preview = engagement_post_preview(candidate, account, "story" if kind == "story" else "")
+            if not preview:
+                continue
+            key = engagement_post_cache_key(account, preview["mediaId"])
+            timestamp = int(item.get("receivedAt") or 0)
+            if timestamp > int((cache.get(key) or {}).get("updatedAt") or 0):
+                preview["updatedAt"] = timestamp
+                cache[key] = preview
+    return cache
+
+
+def engagement_apply_post_preview(item: dict, previews: dict | None = None) -> None:
     media_id = str(item.get("mediaId") or "")
     if not media_id:
         return
-    cache: dict = engagement_load(ENGAGEMENT_POST_CACHE_FILE, {})  # type: ignore[assignment]
+    cache = previews if previews is not None else engagement_load(ENGAGEMENT_POST_CACHE_FILE, {})
     preview = cache.get(engagement_post_cache_key(item.get("accountId"), media_id))
     if not isinstance(preview, dict):
         return
     for field in ("mediaType", "mediaUrl", "mediaThumbnail", "mediaCaption"):
+        if field == "mediaType" and str(item.get("mediaType") or "") in {"story_reply", "story_mention"}:
+            continue
         if preview.get(field):
             item[field] = preview[field]
     if preview.get("permalink"):
@@ -6481,20 +6541,20 @@ def engagement_apply_post_preview(item: dict) -> None:
 
 def engagement_request_post_previews_async(account: dict, connection: dict) -> None:
     """Ask BoxAPI for card metadata; result arrives through the secured webhook."""
-    try:
-        engagement_box_request("/service/actions/list_posts", "POST", {
-            "account_id": str(account.get("remoteAccountId") or ""),
-            "fields": ["id", "media_type", "media_url", "thumbnail_url", "permalink", "caption", "timestamp"],
-            "limit": 100,
-        }, connection)
-    except Exception:
-        # Inbox loading must never fail merely because a nonessential preview
-        # refresh is temporarily unavailable. Existing cached cards stay shown.
-        return
+    account_id = str(account.get("remoteAccountId") or "")
+    for operation, payload in [
+        ("list_posts", {"account_id": account_id, "fields": ["id", "media_type", "media_url", "thumbnail_url", "permalink", "caption", "timestamp"], "limit": 100}),
+        ("list_stories", {"account_id": account_id, "limit": 25}),
+    ]:
+        try:
+            engagement_box_request("/service/actions/" + operation, "POST", payload, connection)
+        except Exception:
+            # Each metadata source is independent and never blocks the inbox.
+            continue
 
 
 def engagement_queue_post_previews(config: dict, selected_accounts: set[str] | None = None) -> None:
-    """Rate-limit list_posts refreshes per connected page to once/15 minutes."""
+    """Rate-limit card metadata refreshes per connected page to once/15 minutes."""
     now, changed = int(time.time()), False
     for account in config.get("accounts", []):
         if not isinstance(account, dict) or not account.get("active"):
@@ -6890,6 +6950,19 @@ def engagement_is_comment(item: dict) -> bool:
     return str(item.get("eventType") or "").lower() in {"comment", "comments"}
 
 
+ENGAGEMENT_SYSTEM_EVENTS = frozenset({
+    "follow_status", "list_stories", "list_story", "list_posts", "list_post",
+    "send_message", "send_image", "send_attachment", "send_generic_template", "reply_comment",
+    "messaging_seen", "messaging_deliveries", "message_reactions", "conversation_conversations",
+    "show_profile", "profile", "profile_result", "user_profile",
+})
+
+
+def engagement_is_system_event(item: dict) -> bool:
+    kind = str(item.get("eventType") or "").lower()
+    return kind.startswith("action.") or kind in ENGAGEMENT_SYSTEM_EVENTS
+
+
 def engagement_message_media(message: object, data: dict) -> dict:
     """Normalize documented Instagram DM attachments and story replies.
 
@@ -7029,7 +7102,7 @@ def engagement_message_button(message: object, data: dict) -> dict:
     return {"buttonLabel": label or payload or url, "buttonPayload": payload, "buttonUrl": url}
 
 
-def engagement_enrich_inbox_item(item: dict) -> dict:
+def engagement_enrich_inbox_item(item: dict, previews: dict | None = None) -> dict:
     """Backfill stable Instagram identity/media fields from the stored raw payload.
 
     BoxAPI's comments webhook uses `from`, whereas direct messages use
@@ -7074,8 +7147,8 @@ def engagement_enrich_inbox_item(item: dict) -> dict:
             item["mediaType"] = "audio"
         elif suffix in {".jpg", ".jpeg", ".png", ".webp"}:
             item["mediaType"] = "image"
-    if engagement_is_comment(item):
-        engagement_apply_post_preview(item)
+    if engagement_is_comment(item) or str(item.get("mediaType") or "") in {"story_reply", "story_mention"}:
+        engagement_apply_post_preview(item, previews)
     return item
 
 
@@ -7292,12 +7365,14 @@ def engagement_inbox(form: cgi.FieldStorage, user: dict) -> dict:
     if form.getfirst("view", "").strip() == "thread":
         return engagement_thread(form, user)
     entries: list[dict] = engagement_load(ENGAGEMENT_INBOX_FILE, [])  # type: ignore[assignment]
+    config = engagement_config()
+    previews = engagement_historical_previews(entries, config)
     selected = {item for item in form.getfirst("accountIds", "").split(",") if item}
     required_tags = {item.strip() for item in form.getfirst("tags", "").split(",") if item.strip()}
     # The official list_posts action is asynchronous. Trigger a bounded
     # refresh while serving the existing inbox so the UI stays fast and the
     # webhook fills real caption/cover metadata moments later.
-    engagement_queue_post_previews(engagement_config(), selected or None)
+    engagement_queue_post_previews(config, selected or None)
     event_types = {item for item in form.getfirst("eventTypes", "").split(",") if item}
     status = form.getfirst("status", "all")
     try:
@@ -7305,7 +7380,7 @@ def engagement_inbox(form: cgi.FieldStorage, user: dict) -> dict:
         before = max(0, int(form.getfirst("before", "0")))
     except (TypeError, ValueError):
         page_size, before = 120, 0
-    filtered = [item for item in entries if (not selected or item.get("accountId") in selected) and (not event_types or item.get("eventType") in event_types) and (status == "all" or item.get("status") == status) and (not required_tags or required_tags.issubset({str(tag) for tag in item.get("tags", []) if isinstance(tag, str)}))]
+    filtered = [item for item in entries if isinstance(item, dict) and not engagement_is_system_event(item) and (not selected or item.get("accountId") in selected) and (not event_types or item.get("eventType") in event_types) and (status == "all" or item.get("status") == status) and (not required_tags or required_tags.issubset({str(tag) for tag in item.get("tags", []) if isinstance(tag, str)}))]
     ordered = sorted(filtered, key=lambda item: int(item.get("receivedAt", 0)), reverse=True)
     if before:
         ordered = [item for item in ordered if int(item.get("receivedAt", 0)) < before]
@@ -7332,7 +7407,7 @@ def engagement_inbox(form: cgi.FieldStorage, user: dict) -> dict:
         if isinstance(profile_item, dict) and "profile" in str(profile_item.get("eventType", "")).lower() and profile_item.get("senderId"):
             profile_by_sender[(str(profile_item.get("accountId") or ""), str(profile_item.get("senderId") or ""))] = profile_item
     for item in page:
-        engagement_enrich_inbox_item(item)
+        engagement_enrich_inbox_item(item, previews)
         if engagement_is_comment(item):
             media_key = str(item.get("mediaId") or item.get("mediaPermalink") or item.get("mediaUrl") or "")
             total, unread = post_counts.get((str(item.get("accountId") or ""), media_key), (0, 0))
@@ -7341,7 +7416,7 @@ def engagement_inbox(form: cgi.FieldStorage, user: dict) -> dict:
         if item.get("direction") == "outgoing" and item.get("parentEventId"):
             parent = by_event_id.get(str(item.get("parentEventId")))
             if isinstance(parent, dict):
-                engagement_enrich_inbox_item(parent)
+                engagement_enrich_inbox_item(parent, previews)
                 for field in ("mediaId", "mediaType", "mediaThumbnail", "mediaUrl", "mediaPermalink", "mediaCaption", "storyPublishedAt"):
                     if not item.get(field) and parent.get(field): item[field] = parent[field]
         profile = profile_by_sender.get((str(item.get("accountId") or ""), str(item.get("senderId") or "")))
@@ -7368,6 +7443,8 @@ def engagement_thread(form: cgi.FieldStorage, user: dict) -> dict:
     source = next((item for item in entries if isinstance(item, dict) and str(item.get("eventId") or "") == event_id), None)
     if not isinstance(source, dict):
         raise ClientError("مورد انتخاب‌شده در آرشیو پیدا نشد.", HTTPStatus.NOT_FOUND)
+    if engagement_is_system_event(source):
+        raise ClientError("این رویداد مربوط به عملیات سرویس است و پیام گفتگو نیست.", HTTPStatus.NOT_FOUND)
     try:
         page_size = min(max(int(form.getfirst("limit", "100")), 20), 200)
         before = max(0, int(form.getfirst("before", "0")))
@@ -7383,13 +7460,14 @@ def engagement_thread(form: cgi.FieldStorage, user: dict) -> dict:
         sender_id = str(source.get("senderId") or "")
         if not sender_id:
             raise ClientError("شناسهٔ مخاطب این گفتگو موجود نیست.", HTTPStatus.CONFLICT)
-        matches = [item for item in entries if isinstance(item, dict) and not engagement_is_comment(item) and str(item.get("accountId") or "") == account_id and str(item.get("senderId") or "") == sender_id and not str(item.get("eventType") or "").lower().startswith("action.")]
+        matches = [item for item in entries if isinstance(item, dict) and not engagement_is_comment(item) and not engagement_is_system_event(item) and str(item.get("accountId") or "") == account_id and str(item.get("senderId") or "") == sender_id]
     ordered = sorted(matches, key=lambda item: (int(item.get("receivedAt", 0) or 0), str(item.get("eventId") or "")), reverse=True)
     if before:
         ordered = [item for item in ordered if int(item.get("receivedAt", 0) or 0) < before]
     page = ordered[:page_size]
+    previews = engagement_historical_previews(entries, engagement_config())
     for item in page:
-        engagement_enrich_inbox_item(item)
+        engagement_enrich_inbox_item(item, previews)
         if any(item.get(field) and not item.get(cache) for field, cache in (("mediaUrl", "mediaCache"), ("mediaThumbnail", "mediaThumbnailCache"), ("senderProfilePhoto", "senderProfilePhotoCache"))):
             queue_engagement_item_media(item)
     total_incoming = sum(1 for item in matches if item.get("direction") != "outgoing")
@@ -8536,6 +8614,7 @@ def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: 
         actions = engagement_rule_actions(rule)
         if not actions:
             continue
+        source["ruleId"] = rule.get("ruleId", "")
         primary = actions[0]
         mode = str(primary.get("mode") or "approval")
         instruction = str(primary.get("text") or "").strip()
@@ -8692,9 +8771,11 @@ def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: 
             outgoing = {"eventId": str(uuid.uuid4()), "platform": "instagram", "accountId": source.get("accountId", ""), "eventType": "comment" if engagement_is_comment(source) else "messaging", "senderId": source.get("senderId", ""), "senderName": "پاسخ خودکار", "senderUsername": source.get("senderUsername", ""), "direction": "outgoing", "parentEventId": source.get("eventId", ""), "text": response_text, "receivedAt": int(time.time()), "receivedAtMs": int(time.time() * 1000), "status": "sent", "ruleId": rule.get("ruleId", ""), "autoReply": True, "aiAutoReply": is_ai, "conversationMaxMessages": max((int(action.get("conversationMaxMessages", 5) or 5) for action in executable if str(action.get("mode")) == "ai_auto_reply"), default=0), "mediaId": source.get("mediaId", ""), "mediaType": source.get("mediaType", ""), "mediaThumbnail": source.get("mediaThumbnail", ""), "mediaUrl": source.get("mediaUrl", ""), "storyContext": source.get("storyContext", "")}
             records[outgoing["eventId"]] = outgoing
             source["status"] = "auto_replied"
+            source.pop("autoReplyError", None)
         except Exception as exc:
             source["status"] = "auto_reply_failed"
             source["autoReplyError"] = str(exc)[:500]
+            source["autoReplyFailedAt"] = int(time.time())
         # First matching rule wins. This makes priority predictable.
         return
     if cooldown_hit:
@@ -8727,13 +8808,12 @@ def ingest_box_webhook(environ: dict, start_response) -> list[bytes]:
             if not isinstance(body, dict):
                 continue
             data = body.get("data", body)
-            if not isinstance(data, dict):
-                continue
-            event_id = str(body.get("event_id") or data.get("id") or hashlib.sha256(json.dumps(envelope, sort_keys=True).encode()).hexdigest())
-            remote_account_id = str(body.get("account_id") or data.get("account_id") or "")
-            matching_account = next((item for item in config.get("accounts", []) if isinstance(item, dict) and (item.get("remoteAccountId") == remote_account_id or item.get("id") == remote_account_id)), None)
-            account_id = str((matching_account or {}).get("id") or remote_account_id)
-            raw_event_type = str(body.get("event_type") or data.get("event_type") or "unknown").lower()
+            values = data if isinstance(data, dict) else {}
+            event_id = str(body.get("event_id") or values.get("id") or hashlib.sha256(json.dumps(envelope, sort_keys=True).encode()).hexdigest())
+            account_id = engagement_callback_account(body, data, config)
+            matching_account = next((item for item in config.get("accounts", []) if isinstance(item, dict) and str(item.get("id") or "") == account_id), None)
+            raw_event_type = str(body.get("event_type") or values.get("event_type") or "unknown").lower()
+            callback_kind = raw_event_type.removeprefix("action.")
             # Keep a single stable value internally. Older stored events remain
             # supported by engagement_is_comment().
             event_type = "comment" if raw_event_type in {"comment", "comments"} else raw_event_type
@@ -8741,8 +8821,13 @@ def ingest_box_webhook(environ: dict, start_response) -> list[bytes]:
             # webhook. It is metadata for comment cards, not an inbox message;
             # persisting it separately prevents blank provider actions from
             # appearing as "پیام بدون متن".
-            if "list_posts" in raw_event_type or "list_post" in raw_event_type:
-                received += max(1, engagement_store_post_previews(data, account_id))
+            if callback_kind in {"list_posts", "list_post", "list_stories", "list_story"}:
+                received += max(1, engagement_store_post_previews(data, account_id, "story" if "stor" in callback_kind else ""))
+                continue
+            if engagement_is_system_event({"eventType": raw_event_type}) and callback_kind not in {"show_profile", "profile", "profile_result", "user_profile"}:
+                received += 1
+                continue
+            if not isinstance(data, dict):
                 continue
             # Current direct payload: data={sender, recipient, timestamp, message}.
             # Documented batch payload: data={messaging:[{sender, message}]}.
@@ -8792,14 +8877,14 @@ def ingest_box_webhook(environ: dict, start_response) -> list[bytes]:
                             queue_engagement_item_media(old_item)
             # Profile lookup is delivered asynchronously by BoxAPI. It enriches
             # the existing chat and must never appear as a new blank message.
-            is_profile_event = event_type.lower() in {"show_profile", "profile", "profile_result", "user_profile", "action.show_profile"} or ((sender_name or sender_username or sender_photo) and not text and not isinstance(message.get("message"), dict))
-            if is_profile_event and sender:
+            is_profile_event = callback_kind in {"show_profile", "profile", "profile_result", "user_profile"} or ((sender_name or sender_username or sender_photo) and not text and not isinstance(message.get("message"), dict))
+            if is_profile_event:
                 received += 1
                 continue
             previous = records.get(event_id, {})
             is_new_event = not previous
             media = engagement_message_media(message_body, data)
-            records[event_id] = {"eventId": event_id, "platform": "instagram", "accountId": account_id, "eventType": event_type, "senderId": conversation_sender, "senderName": ("پاسخ ادمین" if is_outgoing_event else sender_name) or str(previous.get("senderName") or ""), "senderUsername": sender_username or str(previous.get("senderUsername") or ""), "senderProfilePhoto": sender_photo or str(previous.get("senderProfilePhoto") or ""), "senderProfilePhotoCache": str(previous.get("senderProfilePhotoCache") or ""), "direction": "outgoing" if is_outgoing_event else "incoming", "text": text[:8000], "buttonLabel": str(button.get("buttonLabel") or previous.get("buttonLabel") or "")[:500], "buttonPayload": str(button.get("buttonPayload") or previous.get("buttonPayload") or "")[:1000], "buttonUrl": str(button.get("buttonUrl") or previous.get("buttonUrl") or "")[:2000], "receivedAt": int(previous.get("receivedAt") or time.time()), "receivedAtMs": int(previous.get("receivedAtMs") or time.time() * 1000), "status": str(previous.get("status") or ("sent" if is_outgoing_event else "new")), "mediaId": str(media.get("mediaId") or previous.get("mediaId") or ""), "mediaType": str(media.get("mediaType") or previous.get("mediaType") or ""), "mediaThumbnail": str(media.get("mediaThumbnail") or previous.get("mediaThumbnail") or ""), "mediaThumbnailCache": str(previous.get("mediaThumbnailCache") or ""), "mediaUrl": str(media.get("mediaUrl") or previous.get("mediaUrl") or ""), "mediaPermalink": str(media.get("mediaPermalink") or previous.get("mediaPermalink") or ""), "mediaCache": str(previous.get("mediaCache") or ""), "mediaCaption": str(media.get("mediaCaption") or previous.get("mediaCaption") or ""), "storyPublishedAt": int(media.get("storyPublishedAt") or previous.get("storyPublishedAt") or 0), "profileRequestedAt": int(previous.get("profileRequestedAt") or 0), "raw": envelope}
+            records[event_id] = {**previous, "eventId": event_id, "platform": "instagram", "accountId": account_id, "eventType": event_type, "senderId": conversation_sender, "senderName": ("پاسخ ادمین" if is_outgoing_event else sender_name) or str(previous.get("senderName") or ""), "senderUsername": sender_username or str(previous.get("senderUsername") or ""), "senderProfilePhoto": sender_photo or str(previous.get("senderProfilePhoto") or ""), "senderProfilePhotoCache": str(previous.get("senderProfilePhotoCache") or ""), "direction": "outgoing" if is_outgoing_event else "incoming", "text": text[:8000], "buttonLabel": str(button.get("buttonLabel") or previous.get("buttonLabel") or "")[:500], "buttonPayload": str(button.get("buttonPayload") or previous.get("buttonPayload") or "")[:1000], "buttonUrl": str(button.get("buttonUrl") or previous.get("buttonUrl") or "")[:2000], "receivedAt": int(previous.get("receivedAt") or time.time()), "receivedAtMs": int(previous.get("receivedAtMs") or time.time() * 1000), "status": str(previous.get("status") or ("sent" if is_outgoing_event else "new")), "mediaId": str(media.get("mediaId") or previous.get("mediaId") or ""), "mediaType": str(media.get("mediaType") or previous.get("mediaType") or ""), "mediaThumbnail": str(media.get("mediaThumbnail") or previous.get("mediaThumbnail") or ""), "mediaThumbnailCache": str(previous.get("mediaThumbnailCache") or ""), "mediaUrl": str(media.get("mediaUrl") or previous.get("mediaUrl") or ""), "mediaPermalink": str(media.get("mediaPermalink") or previous.get("mediaPermalink") or ""), "mediaCache": str(previous.get("mediaCache") or ""), "mediaCaption": str(media.get("mediaCaption") or previous.get("mediaCaption") or ""), "storyPublishedAt": int(media.get("storyPublishedAt") or previous.get("storyPublishedAt") or 0), "profileRequestedAt": int(previous.get("profileRequestedAt") or 0), "raw": envelope}
             # Meta attachment links are temporary and unreliable inside the
             # Telegram WebView. Store the event first and mirror them through
             # the bounded background queue after this callback returns.

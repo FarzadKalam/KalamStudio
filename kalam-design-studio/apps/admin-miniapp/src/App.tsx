@@ -9,6 +9,7 @@ import {
 } from "react";
 import { VideoSceneEditor } from "./VideoSceneEditor";
 import { AiProviderKeysPanel } from "./AiProviderKeysPanel";
+import { engagementMediaIsVideo, isEngagementSystemEvent } from "./engagement-events";
 import { changeSceneDuration, scopedTimeline, sceneDuration, videoDurations, videoSeconds } from "./video-scenes";
 import { seedNextSlide, slideNewsContract, slideVisualContract, slideVisualIssue } from "./series-visuals";
 import {
@@ -2885,7 +2886,7 @@ function EngagementMessageMedia({ item }: { item: EngagementInboxItem }) {
   if (type === "story_reply")
     return <section className="story-reply-context">
       <small>↪ پاسخ به این استوری</small>
-      {url ? <a href={mediaLink} rel="noreferrer" target="_blank"><img src={item.mediaThumbnail || url} alt="استوری‌ای که کاربر به آن پاسخ داده است" /></a> : permalink ? <a className="shared-media-link" href={permalink} rel="noreferrer" target="_blank">مشاهدهٔ این استوری</a> : <span className="story-reply-placeholder">▯</span>}
+      {url ? <a href={mediaLink} rel="noreferrer" target="_blank"><StoryPreviewMedia item={item} /></a> : permalink ? <a className="shared-media-link" href={permalink} rel="noreferrer" target="_blank">مشاهدهٔ این استوری</a> : <span className="story-reply-placeholder">▯</span>}
       <b>{item.mediaCaption || "استوری"}</b>
       <time>{formatEngagementTime(item.storyPublishedAt || item.receivedAt)}</time>
     </section>;
@@ -2895,8 +2896,8 @@ function EngagementMessageMedia({ item }: { item: EngagementInboxItem }) {
     const sharedLink = permalink || item.mediaUrl || url;
     return <section className="shared-media-card">{url ? <a className="engagement-message-media-link" href={sharedLink} rel="noreferrer" target="_blank"><img className="engagement-message-media" src={item.mediaThumbnail || url} alt="محتوای اشتراک‌گذاری‌شده" /></a> : <span className="shared-media-placeholder" aria-hidden="true">{type.includes("reel") ? "▶" : "↗"}</span>}{sharedLink ? <a className="shared-media-link" href={sharedLink} rel="noreferrer" target="_blank">مشاهدهٔ پست یا استوری پیوست‌شده</a> : <small className="engagement-media-label">محتوای اشتراک‌گذاری‌شده</small>}{item.mediaCaption && <small>{item.mediaCaption}</small>}</section>;
   }
-  if (type.includes("video") || type.includes("reel"))
-    return url ? <video className="engagement-message-media" controls playsInline preload="metadata" poster={item.mediaThumbnail} src={url} /> : <small className="engagement-media-label">ویدئو / ریلز</small>;
+  if (type.includes("video") || type.includes("reel") || engagementMediaIsVideo(url))
+    return url ? <video className="engagement-message-media" controls playsInline preload="metadata" poster={engagementMediaIsVideo(item.mediaThumbnail) ? undefined : item.mediaThumbnail} src={url} /> : <small className="engagement-media-label">ویدئو / ریلز</small>;
   if (url && (type.includes("image") || type.includes("photo") || type.includes("sticker") || type.includes("story") || type.includes("share")))
     return <a className="engagement-message-media-link" href={item.mediaUrl || url} rel="noreferrer" target="_blank"><img className="engagement-message-media" src={item.mediaThumbnail || url} alt={type === "story_reply" ? "استوریِ پاسخ‌داده‌شده" : type === "share" ? "محتوای اشتراک‌گذاری‌شده" : "رسانهٔ پیام"} /></a>;
   return <small className="engagement-media-label">{type === "share" ? "پست یا استوری اشتراک‌گذاری‌شده" : type || "پیوست پیام"}{item.mediaUrl ? " · برای مشاهده لمس کنید" : ""}</small>;
@@ -2911,13 +2912,6 @@ function EngagementMessageButton({ item }: { item: EngagementInboxItem }) {
       {item.buttonPayload && <small>مقدار: {item.buttonPayload}</small>}
     </div>
   );
-}
-
-function isEngagementSystemEvent(item: EngagementInboxItem) {
-  const eventType = (item.eventType ?? "").toLowerCase();
-  // Action callbacks and reaction receipts are delivery metadata from BoxAPI,
-  // not a conversation created by an Instagram user.
-  return eventType.startsWith("action.") || eventType === "message_reactions";
 }
 
 function engagementMessageSummary(item: EngagementInboxItem) {
@@ -2943,9 +2937,9 @@ function isStoryReplyItem(item: EngagementInboxItem) {
 function StoryPreviewMedia({ item }: { item: EngagementInboxItem }) {
   const source = item.mediaThumbnail || item.mediaUrl || "";
   const type = (item.mediaType ?? "").toLowerCase();
-  const video = type.includes("video") || type.includes("reel") || /\.(mp4|mov|webm|m4v)(?:\?|$)/i.test(source);
+  const video = Boolean(item.mediaUrl) && (type.includes("video") || type.includes("reel") || engagementMediaIsVideo(item.mediaUrl)) || engagementMediaIsVideo(source);
   if (!source) return <span aria-hidden="true">▯</span>;
-  return video ? <video muted playsInline preload="metadata" poster={item.mediaThumbnail && !/\.(mp4|mov|webm|m4v)(?:\?|$)/i.test(item.mediaThumbnail) ? item.mediaThumbnail : undefined} src={item.mediaUrl || item.mediaThumbnail} /> : <img loading="lazy" src={source} alt="استوری" />;
+  return video ? <video muted playsInline preload="metadata" poster={item.mediaThumbnail && !engagementMediaIsVideo(item.mediaThumbnail) ? item.mediaThumbnail : undefined} src={item.mediaUrl || item.mediaThumbnail} /> : <img loading="lazy" src={source} alt="استوری" />;
 }
 
 function EngagementMessenger({
@@ -8366,7 +8360,7 @@ function App() {
   // replacing state would make already loaded history visibly disappear.
   function mergeEngagementInboxItems(items: EngagementInboxItem[], nextCursor?: number) {
     setEngagementInbox((current) =>
-      Array.from(new Map([...current, ...items].map((item) => [item.eventId, item])).values())
+      Array.from(new Map([...current, ...items].filter((item) => !isEngagementSystemEvent(item)).map((item) => [item.eventId, item])).values())
         .sort((left, right) => right.receivedAt - left.receivedAt),
     );
     if (nextCursor) {
