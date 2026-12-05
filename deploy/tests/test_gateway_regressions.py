@@ -355,6 +355,43 @@ class GatewayRegressionTests(unittest.TestCase):
         self.assertEqual(result, "پیشنهاد سالم")
         self.assertEqual(provider.call_count, 2)
 
+    def test_story_rule_instruction_is_sent_as_system_message_before_contact_data(self) -> None:
+        instruction = gateway.engagement_ai_rule_instruction(
+            {'scope': {'kind': 'story'}}, {'text': 'برای نام خیابان بدون نقطه تشکر کن.'})
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(
+            {'choices': [{'message': {'content': 'ممنون از مشارکت شما'}}]}, ensure_ascii=False).encode('utf-8')
+        with mock.patch.object(gateway, 'text_model_connection', return_value={'model': 'gpt-6.1-terra', 'label': 'تارس'}), mock.patch.object(gateway._AI_PROVIDERS, 'open_text_request', return_value=response) as provider:
+            gateway.morning_ai_text('پیام مخاطب: صدر', 'test', 'tars::gpt-6.1-terra', system_instruction=instruction)
+        messages = provider.call_args.args[1]['messages']
+        self.assertEqual([message['role'] for message in messages], ['system', 'user'])
+        self.assertIn('برای نام خیابان بدون نقطه تشکر کن.', messages[0]['content'])
+        self.assertIn('استوری مشخصی', messages[0]['content'])
+        self.assertEqual(messages[1]['content'], 'پیام مخاطب: صدر')
+
+    def test_non_story_rule_does_not_invent_story_context(self) -> None:
+        instruction = gateway.engagement_ai_rule_instruction({'scope': {}}, {'text': 'پاسخ عادی بده.'})
+        self.assertNotIn('استوری مشخصی', instruction)
+        self.assertIn('پاسخ عادی بده.', instruction)
+
+    def test_story_ai_reply_passes_the_selected_action_instruction_to_the_model(self) -> None:
+        source = {'eventId': 'current', 'accountId': 'page', 'senderId': 'person', 'text': 'صدر'}
+        action = {'text': 'برای نام معبر بدون نقطه تشکر کن.', 'character': 'none'}
+        with (
+            mock.patch.object(gateway, 'text_model_connection'),
+            mock.patch.object(gateway, 'text_model_settings', return_value={'replyModel': 'tars::gpt-6.1-terra'}),
+            mock.patch.object(gateway, 'engagement_config', return_value={'accounts': []}),
+            mock.patch.object(gateway, 'engagement_active_conversation_items', return_value=[]),
+            mock.patch.object(gateway, 'engagement_unanswered_message_batch', return_value=[source]),
+            mock.patch.object(gateway, 'engagement_relevant_references', return_value=''),
+            mock.patch.object(gateway, 'engagement_tag_inventory', return_value=[]),
+            mock.patch.object(gateway, 'engagement_ai_context', return_value='دانش عمومی نامرتبط'),
+            mock.patch.object(gateway, 'morning_ai_text', return_value='از همراهی شما ممنونیم.') as model,
+        ):
+            gateway.engagement_ai_reply({}, source, {'scope': {'kind': 'story'}}, action)
+        self.assertIn(action['text'], model.call_args.kwargs['system_instruction'])
+        self.assertIn('استوری مشخصی', model.call_args.kwargs['system_instruction'])
+
     def test_concurrent_json_writes_remain_valid_and_leave_no_shared_temp_file(self) -> None:
         target = self.data_dir / "state.json"
         with ThreadPoolExecutor(max_workers=8) as pool:
