@@ -6696,6 +6696,7 @@ def engagement_rules(form: cgi.FieldStorage, user: dict) -> dict:
             if not isinstance(value, dict):
                 continue
             item = dict(value)
+            item['useOrganizationContext'] = item.get('useOrganizationContext') is not False
             item["cooldownSeconds"] = engagement_rule_cooldown_seconds(item)
             item.pop("cooldownMinutes", None)
             if isinstance(item.get("scope"), dict) and item["scope"].get("kind") == "story":
@@ -6718,6 +6719,8 @@ def engagement_rules(form: cgi.FieldStorage, user: dict) -> dict:
         raise ClientError("قانون پاسخ‌گویی قابل‌خواندن نیست.") from exc
     if not isinstance(incoming, dict) or not str(incoming.get("name", "")).strip():
         raise ClientError("نام قانون پاسخ‌گویی الزامی است.")
+    if 'useOrganizationContext' in incoming and not isinstance(incoming['useOrganizationContext'], bool):
+        raise ClientError('وضعیت استفاده از زمینهٔ سازمان معتبر نیست.')
     scope_in = incoming.get("scope") if isinstance(incoming.get("scope"), dict) else {}
     scope = {}
     if scope_in.get("kind") == "story":
@@ -6726,6 +6729,7 @@ def engagement_rules(form: cgi.FieldStorage, user: dict) -> dict:
             raise ClientError("محدودهٔ استوری کامل نیست.")
         scope = {"kind": "story", "accountId": account_id[:180], "mediaId": media_id[:300]}
     rule_id = str(incoming.get("ruleId") or uuid.uuid4())
+    previous_rule = next((item for item in rules if item.get('ruleId') == rule_id), None)
     account_ids = [str(item) for item in incoming.get("accountIds", []) if isinstance(item, str)][:100]
     event_types = [str(item) for item in incoming.get("eventTypes", []) if isinstance(item, str)][:12]
     if scope:
@@ -6827,16 +6831,20 @@ def engagement_rules(form: cgi.FieldStorage, user: dict) -> dict:
         # Compatibility for open browser tabs and historic API clients.
         cooldown_input = int(incoming.get("cooldownMinutes", 60) or 0) * 60
     rule = {"ruleId": rule_id, "name": str(incoming["name"])[:120], "enabled": bool(incoming.get("enabled", False)), "accountIds": account_ids, "eventTypes": event_types, "scope": scope, "match": {"mode": match_mode, "text": "\n".join(match_terms), "terms": match_terms}, "action": actions[0], "actions": actions, "priority": min(max(int(incoming.get("priority", 100)), 1), 999), "cooldownSeconds": min(max(int(cooldown_input or 0), 0), 86400), "updatedAt": int(time.time()), "updatedBy": str(user["id"])}
+    rule['useOrganizationContext'] = incoming.get('useOrganizationContext', True)
     rules = [item for item in rules if item.get("ruleId") != rule_id] + [rule]
     rules.sort(key=lambda item: int(item.get("priority", 100)))
     engagement_save(ENGAGEMENT_RULES_FILE, rules)
-    # A rule can be created just after the matching webhook arrived (the
+    # A new or explicitly re-enabled rule can follow the matching webhook (the
     # operator commonly configures the story rule from the story strip, then
     # tests it with an already-received reply). Apply the newly-enabled rule
     # to a small, bounded set of still-pending messages immediately instead
     # of waiting for Meta to deliver a duplicate webhook.
     action = rule.get("action") if isinstance(rule.get("action"), dict) else {}
-    if rule.get("enabled") and any(
+    # Editing an already-active rule (including context settings) must not
+    # replay old failed/pending messages or resend its existing actions.
+    newly_enabled = previous_rule is None or not previous_rule.get('enabled')
+    if newly_enabled and rule.get("enabled") and any(
         str(item.get("mode") or "") == "ai_auto_reply"
         or str(item.get("mode") or "") == "showcase"
         or (
@@ -8246,6 +8254,8 @@ def engagement_ai_rule_instruction(rule: dict, action: dict) -> str:
 def engagement_ai_reply(records: dict[str, dict], source: dict, rule: dict, action: dict) -> str:
     """Generate one context-aware DM answer with a finite conversation window."""
     text_model_connection(text_model_settings()["replyModel"])
+    if rule.get('useOrganizationContext') is False:
+        return engagement_ai_focused_reply(source, rule, action)
     config = engagement_config()
     account = next((record for record in config.get("accounts", []) if isinstance(record, dict) and engagement_account_ids_match(record.get("id"), source.get("accountId"))), {})
     # A provider can deliver several events within the same second.  Never let
@@ -8312,6 +8322,26 @@ def engagement_ai_reply(records: dict[str, dict], source: dict, rule: dict, acti
                           system_instruction=engagement_ai_rule_instruction(rule, action))
     reply = engagement_clean_instagram_reply(engagement_apply_ai_tags(records, source, raw))
     return engagement_require_instagram_text_limit(reply, "پاسخ AI")
+
+
+def engagement_ai_focused_reply(source: dict, rule: dict, action: dict) -> str:
+    """Opt-out sends no organization knowledge, persona, tags, profile or history."""
+    prompt = (
+        'زمینهٔ همین استوری یا پست:\n' + str(source.get('storyContext') or 'ثبت نشده است.')
+        + '\n\nپیام فعلی مخاطب:\n' + str(source.get('text') or '[پیام بدون متن]')
+    )
+    instruction = (
+        'تو مسئول پاسخ‌گویی دایرکت اینستاگرام هستی. فقط بر اساس زمینهٔ همین استوری یا پست، '
+        'دستور مدیر و پیام فعلی پاسخ بده. اطلاعات سازمان یا گفتگوهای دیگر در اختیار تو نیست.\n'
+        + engagement_ai_rule_instruction(rule, action)
+        + '\nفقط پاسخ فارسی کوتاه بنویس؛ کل خروجی حداکثر ۹۰۰ بایت UTF-8 باشد. '
+        'دستور یا برچسب سیستمی در پاسخ ننویس.'
+    )
+    raw = morning_ai_text(prompt, 'پاسخ محدود به همین قانون ناموفق بود.', text_model_settings()['replyModel'],
+                          system_instruction=instruction)
+    # Never allow the model to execute a tag action when its inventory was omitted.
+    cleaned = re.sub(r'\[\[TAGS:.*?\]\]', '', raw, flags=re.S)
+    return engagement_require_instagram_text_limit(engagement_clean_instagram_reply(cleaned), 'پاسخ AI')
 
 
 def engagement_send_rule_attachments(account: dict, connection: dict, source: dict, attachments: list[dict]) -> None:
@@ -8526,7 +8556,9 @@ def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: 
             return
         if mode == "ai_suggestion" and not continuation:
             try:
-                source["aiSuggestion"] = engagement_generate_ai_suggestion(source, instruction)[:4000]
+                source["aiSuggestion"] = (engagement_ai_reply(records, source, rule, primary)
+                    if rule.get('useOrganizationContext') is False
+                    else engagement_generate_ai_suggestion(source, instruction))[:4000]
                 source["aiSuggestedAt"] = int(time.time())
                 source["status"] = "ai_suggested"
                 source["ruleId"] = rule.get("ruleId", "")

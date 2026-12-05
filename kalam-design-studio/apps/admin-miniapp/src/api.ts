@@ -77,6 +77,7 @@ export type EngagementRule = {
   // older saved rules may still return cooldownMinutes until they are re-saved.
   cooldownSeconds: number;
   cooldownMinutes?: number;
+  useOrganizationContext?: boolean;
   scope?: { kind: "story"; accountId: string; mediaId: string };
 };
 export type EngagementRuleAction = {

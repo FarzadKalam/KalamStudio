@@ -374,6 +374,45 @@ class GatewayRegressionTests(unittest.TestCase):
         self.assertNotIn('استوری مشخصی', instruction)
         self.assertIn('پاسخ عادی بده.', instruction)
 
+    def test_disabled_organization_context_never_loads_or_sends_organization_data(self) -> None:
+        source = {'text': 'صدر', 'storyContext': 'نام خیابان بدون نقطه', 'senderName': 'PRIVATE_CONTACT', 'tags': ['PRIVATE_TAG']}
+        rule = {'useOrganizationContext': False, 'scope': {'kind': 'story'}}
+        with (
+            mock.patch.object(gateway, 'text_model_connection'),
+            mock.patch.object(gateway, 'text_model_settings', return_value={'replyModel': 'tars::gpt-6.1-terra'}),
+            mock.patch.object(gateway, 'engagement_config', side_effect=AssertionError('organization config must not load')),
+            mock.patch.object(gateway, 'engagement_ai_context', side_effect=AssertionError('knowledge must not load')),
+            mock.patch.object(gateway, 'engagement_relevant_references', side_effect=AssertionError('references must not load')),
+            mock.patch.object(gateway, 'engagement_tag_inventory', side_effect=AssertionError('tags must not load')),
+            mock.patch.object(gateway, 'engagement_active_conversation_items', side_effect=AssertionError('history must not load')),
+            mock.patch.object(gateway, 'engagement_apply_ai_tags', side_effect=AssertionError('model tags must not execute')),
+            mock.patch.object(gateway, 'morning_ai_text', return_value='ممنون از شما.\n[[TAGS:["PRIVATE_TAG"]]]') as model,
+        ):
+            reply = gateway.engagement_ai_reply({}, source, rule, {'text': 'تشکر کن.', 'character': 'tara'})
+        self.assertNotIn('TAGS', reply)
+        self.assertIn('نام خیابان بدون نقطه', model.call_args.args[0])
+        self.assertIn('صدر', model.call_args.args[0])
+        self.assertIn('تشکر کن.', model.call_args.kwargs['system_instruction'])
+        self.assertNotIn('PRIVATE_CONTACT', str(model.call_args))
+        self.assertNotIn('PRIVATE_TAG', str(model.call_args))
+
+    def test_rule_context_default_and_editing_active_rule_do_not_replay_messages(self) -> None:
+        old = {'ruleId': 'existing', 'name': 'قانون', 'enabled': True, 'accountIds': [], 'eventTypes': ['messaging'],
+               'match': {'mode': 'contains', 'text': ''}, 'action': {'mode': 'ai_auto_reply', 'text': 'تشکر کن.'}, 'cooldownSeconds': 0}
+        def load(path, default):
+            return [old] if path == gateway.ENGAGEMENT_RULES_FILE else []
+        with mock.patch.object(gateway, 'engagement_load', side_effect=load), mock.patch.object(gateway, 'engagement_save') as save, mock.patch.object(gateway, 'engagement_tag_catalog', return_value=[]), mock.patch.object(gateway, 'engagement_apply_auto_rules', side_effect=AssertionError('existing messages must not replay')):
+            listing = gateway.engagement_rules(FakeForm({'action': 'list'}), {'id': gateway.OWNER_ID})
+            self.assertTrue(listing['rules'][0]['useOrganizationContext'])
+            save.assert_not_called()
+            for setting in (False, True):
+                updated = {**old, 'useOrganizationContext': setting}
+                result = gateway.engagement_rules(FakeForm({'action': 'save', 'rule': json.dumps(updated)}), {'id': gateway.OWNER_ID})
+                self.assertIs(result['rules'][0]['useOrganizationContext'], setting)
+            invalid = {**old, 'useOrganizationContext': 'false'}
+            with self.assertRaises(gateway.ClientError):
+                gateway.engagement_rules(FakeForm({'action': 'save', 'rule': json.dumps(invalid)}), {'id': gateway.OWNER_ID})
+
     def test_story_ai_reply_passes_the_selected_action_instruction_to_the_model(self) -> None:
         source = {'eventId': 'current', 'accountId': 'page', 'senderId': 'person', 'text': 'صدر'}
         action = {'text': 'برای نام معبر بدون نقطه تشکر کن.', 'character': 'none'}

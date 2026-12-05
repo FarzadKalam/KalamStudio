@@ -15337,6 +15337,12 @@ function App() {
                     }
                   />
                 </label>
+                <label className="provider-key-check">
+                  <input type="checkbox" role="switch" checked={editingEngagementRule.useOrganizationContext !== false}
+                    onChange={event => setEditingEngagementRule({ ...editingEngagementRule, useOrganizationContext: event.target.checked })} />
+                  استفاده از زمینهٔ سازمان
+                </label>
+                <small className="hint">اگر خاموش باشد، هوش مصنوعی فقط پیام مخاطب، زمینهٔ همین استوری یا پست و دستور اقدام را دریافت می‌کند؛ دانش سازمان، شخصیت، برچسب‌ها و تاریخچهٔ گفتگو ارسال نمی‌شوند.</small>
                 {editingEngagementRule.scope?.kind === "story" && (() => {
                   const scopedStory = engagementInbox.find((item) => item.accountId === editingEngagementRule.scope?.accountId && item.mediaId === editingEngagementRule.scope?.mediaId && (item.mediaType ?? "").toLowerCase() === "story_reply");
                   const scopedAccount = engagementAccounts.find((item) => item.id === editingEngagementRule.scope?.accountId);
