@@ -7673,6 +7673,14 @@ def request_engagement_profile_async(account: dict, connection: dict, sender_id:
         return
 
 
+def engagement_sync_tags(source: dict, tags: list[str]) -> None:
+    bridge = managed_instagram_bridge()
+    if bridge:
+        account, _connection = engagement_account_for_item(engagement_config(), source)
+        bridge.request("bridge_tags", accountId=str(account.get("remoteAccountId") or ""),
+                       senderId=str(source.get("senderId") or ""), tags=tags)
+
+
 def engagement_tags(form: cgi.FieldStorage, user: dict) -> dict:
     action = form.getfirst("action", "assign")
     items: list[dict] = engagement_load(ENGAGEMENT_INBOX_FILE, [])  # type: ignore[assignment]
@@ -7735,6 +7743,7 @@ def engagement_tags(form: cgi.FieldStorage, user: dict) -> dict:
         lookup = {tag.casefold(): tag for tag in catalog}
         tags = [lookup.get(tag.casefold(), tag) for tag in tags]
     items, source = engagement_source_item(event_id)
+    engagement_sync_tags(source, tags)
     for item in items:
         if isinstance(item, dict) and engagement_account_ids_match(item.get("accountId"), source.get("accountId")) and item.get("senderId") == source.get("senderId"):
             item["tags"] = tags
@@ -8561,6 +8570,8 @@ def engagement_showcases(form: cgi.FieldStorage, user: dict) -> dict:
         if not isinstance(showcase, dict):
             raise ClientError("ویترین انتخاب‌شده پیدا نشد.", HTTPStatus.NOT_FOUND)
         account, connection = engagement_account_for_item(config, source)
+        _TAZE_BRIDGE_CONTEXT.scope = "manual-showcase:" + str(uuid.uuid4())
+        _TAZE_BRIDGE_CONTEXT.last_mid = ""
         engagement_send_showcase(account, connection, source, showcase.get("cards", []))
         outgoing = {"eventId": str(uuid.uuid4()), "platform": "instagram", "accountId": source.get("accountId", ""), "eventType": "messaging", "senderId": source.get("senderId", ""), "senderName": "ویترین", "direction": "outgoing", "parentEventId": source.get("eventId", ""), "text": f"ویترین: {showcase.get('name', '')}", "receivedAt": int(time.time()), "status": "sent", "autoReply": False}
         items.append(outgoing)
@@ -8665,6 +8676,11 @@ def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: 
                 if isinstance(record, dict) and engagement_account_ids_match(record.get("accountId"), source.get("accountId")) and str(record.get("senderId") or "") == str(source.get("senderId") or ""):
                     record["tags"] = current_tags
             source["tags"] = current_tags
+            try:
+                engagement_sync_tags(source, current_tags)
+                source.pop("tagSyncError", None)
+            except Exception:
+                source["tagSyncError"] = "همگام‌سازی برچسب با تازه‌سیستم انجام نشد."
         executable = [
             action for action in actions
             if (

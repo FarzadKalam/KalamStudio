@@ -136,6 +136,18 @@ class EngagementInboxTests(unittest.TestCase):
             apply.assert_not_called()
         self.assertEqual(gateway.engagement_load(gateway.ENGAGEMENT_INBOX_FILE, [])[0]["status"], "auto_replied")
 
+    def test_tag_assignment_syncs_only_this_account_and_sender_and_failure_is_visible(self):
+        source = {"eventId": "tag-source", "eventType": "messaging", "accountId": "connection:remote", "senderId": "person"}
+        gateway.engagement_save(gateway.ENGAGEMENT_INBOX_FILE, [source])
+        bridge = mock.Mock()
+        with mock.patch.object(gateway, "managed_instagram_bridge", return_value=bridge), mock.patch.object(gateway, "engagement_account_for_item", return_value=({"remoteAccountId": "remote"}, {})):
+            gateway.engagement_tags(Form(action="assign", eventId="tag-source", tags="تبلیغاتی"), {})
+            bridge.request.assert_called_once_with("bridge_tags", accountId="remote", senderId="person", tags=["تبلیغاتی"])
+            bridge.request.side_effect = RuntimeError("unavailable")
+            with self.assertRaises(RuntimeError):
+                gateway.engagement_tags(Form(action="assign", eventId="tag-source", tags="جدید"), {})
+        self.assertEqual(gateway.engagement_load(gateway.ENGAGEMENT_INBOX_FILE, [])[0]["tags"], ["تبلیغاتی"])
+
     def test_model_timeout_and_empty_output_have_distinct_safe_errors(self):
         connection = {"label": "تارس", "model": "test-model"}
         for failure, expected in [(TimeoutError("private upstream detail"), "زمان دریافت پاسخ پایان یافت"),

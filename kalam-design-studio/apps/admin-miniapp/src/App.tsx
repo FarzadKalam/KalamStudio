@@ -2992,7 +2992,7 @@ function EngagementMessenger({
   onReply: () => void;
   onSuggest: (instruction: string, character: "none" | "kamran" | "tara") => void;
   showcases: EngagementShowcase[];
-  onSendShowcase: (showcaseId: string) => void;
+  onSendShowcase: (showcaseId: string, eventId: string) => Promise<boolean>;
   onLead: () => void;
   onProfile: () => void;
   onArchive: (eventId: string) => void;
@@ -3016,6 +3016,7 @@ function EngagementMessenger({
   const [selectedConversationIds, setSelectedConversationIds] = useState<string[]>([]);
   const [bulkMessageText, setBulkMessageText] = useState("");
   const [snippetsOpen, setSnippetsOpen] = useState(false);
+  const [pendingShowcaseId, setPendingShowcaseId] = useState("");
   const [snippets, setSnippets] = useState<
     Array<{ name: string; text: string }>
   >(() => {
@@ -3279,7 +3280,8 @@ function EngagementMessenger({
                   </article>
                 ))
               )}
-              <div className="showcase-snippets"><b>ارسال ویترین</b>{showcases.length === 0 ? <small>هنوز ویترینی در تنظیمات اینستاگرام ساخته نشده است.</small> : showcases.map((showcase) => <button disabled={busy} key={showcase.showcaseId} onClick={() => { onSendShowcase(showcase.showcaseId); setSnippetsOpen(false); }} type="button">▣ {showcase.name} · {toPersianDigits(String(showcase.cards.length))} کارت</button>)}</div>
+              <div className="showcase-snippets"><b>انتخاب ویترین</b>{showcases.length === 0 ? <small>هنوز ویترینی در تنظیمات اینستاگرام ساخته نشده است.</small> : showcases.map((showcase) => <button disabled={busy} key={showcase.showcaseId} onClick={() => setPendingShowcaseId(showcase.showcaseId)} type="button">{showcase.name} · {toPersianDigits(String(showcase.cards.length))} کارت</button>)}</div>
+              {pendingShowcaseId && (() => { const preview = showcases.find(item => item.showcaseId === pendingShowcaseId); return preview ? <section className="rule-showcase-preview"><b>{preview.name}</b>{preview.cards.map(card => <article key={card.cardId}><img src={card.image?.url} alt={card.title || "تصویر کارت"} /><div><b>{card.title}</b><small>{card.subtitle}</small><span>{card.buttons?.map(button => button.title).join(" · ")}</span></div></article>)}<button className="primary" disabled={busy || !selected} type="button" onClick={async () => { if (selected && await onSendShowcase(preview.showcaseId, selected.eventId)) { setPendingShowcaseId(""); setSnippetsOpen(false); } }}>ارسال ویترین به این گفتگو</button><button className="secondary" type="button" onClick={() => setPendingShowcaseId("")}>انصراف</button></section> : null; })()}
             </div>
           )}
           <div className="reply-composer">
@@ -8888,13 +8890,15 @@ function App() {
     finally { setEngagementBusy(false); }
   }
 
-  async function sendSelectedShowcase(showcaseId: string) {
-    if (!selectedInboxEventId) return;
+  async function sendSelectedShowcase(showcaseId: string, eventId: string): Promise<boolean> {
+    if (!eventId) { setEngagementError("ابتدا گفتگوی مقصد را انتخاب کنید."); return false; }
     setEngagementReplyBusy(true); setEngagementError("");
     try {
-      const result = await manageEngagementShowcases(telegram?.initData, "send", { showcaseId } as Partial<EngagementShowcase>, selectedInboxEventId);
-      if (result?.item) setEngagementInbox((current) => [...current, result.item!]);
-    } catch (error) { setEngagementError(error instanceof Error ? error.message : "ارسال ویترین ناموفق بود."); }
+      const result = await manageEngagementShowcases(telegram?.initData, "send", { showcaseId } as Partial<EngagementShowcase>, eventId);
+      if (!result?.item) throw new Error("تأیید ارسال ویترین دریافت نشد؛ وضعیت گفتگو را بررسی کنید.");
+      setEngagementInbox((current) => [...current, result.item!]);
+      return true;
+    } catch (error) { setEngagementError(error instanceof Error ? error.message : "ارسال ویترین ناموفق بود."); return false; }
     finally { setEngagementReplyBusy(false); }
   }
 
@@ -14994,7 +14998,7 @@ function App() {
             }}
             onSuggest={(instruction, character) => void suggestEngagementReply(instruction, character)}
             showcases={engagementShowcases}
-            onSendShowcase={(showcaseId) => void sendSelectedShowcase(showcaseId)}
+            onSendShowcase={sendSelectedShowcase}
             onLead={() => void prepareEngagementLead()}
             onTags={(eventId, tags) => void updateEngagementTags(tags, eventId)}
             onToggleAccount={(id) =>
