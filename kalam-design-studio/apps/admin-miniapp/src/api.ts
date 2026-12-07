@@ -83,6 +83,7 @@ export type EngagementRule = {
 export type EngagementRuleAction = {
     mode: string;
     text: string;
+    commentReplyText?: string;
     character?: "none" | "random" | "kamran" | "tara";
     buttons?: Array<{ type?: "postback" | "web_url"; title: string; url?: string; payload?: string }>;
     attachments?: Array<{ attachmentId: string; filename: string; storedFilename?: string; mimeType: string; kind?: "image" | "video" | "audio" | "file"; url?: string }>;
