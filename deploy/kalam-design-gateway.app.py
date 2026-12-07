@@ -6866,6 +6866,7 @@ def engagement_rules(form: cgi.FieldStorage, user: dict) -> dict:
                 continue
             showcase_cards.append({"cardId": str(card.get("cardId") or uuid.uuid4()), "title": title, "subtitle": str(card.get("subtitle") or "").strip()[:500], "image": {"attachmentId": attachment_id, "filename": Path(filename).name[:180], "storedFilename": stored_filename, "mimeType": mime_type[:100]}, "buttons": card_buttons[:3]})
         text = str(source.get("text") or "")[:3000]
+        comment_reply_text = str(source.get("commentReplyText") or "").strip()[:1000]
         tag_name = engagement_tag_normalize(source.get("tagName", ""))
         tag_operation = str(source.get("tagOperation") or "add")
         if tag_operation not in {"add", "remove"}:
@@ -6880,7 +6881,9 @@ def engagement_rules(form: cgi.FieldStorage, user: dict) -> dict:
         # oversize static action at save time so BoxAPI never silently trims it.
         if mode == "auto_reply" and text:
             engagement_require_instagram_text_limit(text, "متن پاسخ ثابت")
-        return {"mode": mode, "text": text, "character": character, "buttons": buttons[:3], "attachments": attachments[:5], "showcaseCards": showcase_cards[:10], "conversationMaxMessages": min(max(int(source.get("conversationMaxMessages", 5) or 5), 1), 50), "tagName": tag_name, "tagOperation": tag_operation}
+        if comment_reply_text:
+            engagement_require_instagram_text_limit(comment_reply_text, "متن ریپلای کامنت")
+        return {"mode": mode, "text": text, "commentReplyText": comment_reply_text, "character": character, "buttons": buttons[:3], "attachments": attachments[:5], "showcaseCards": showcase_cards[:10], "conversationMaxMessages": min(max(int(source.get("conversationMaxMessages", 5) or 5), 1), 50), "tagName": tag_name, "tagOperation": tag_operation}
 
     incoming_actions = incoming.get("actions") if isinstance(incoming.get("actions"), list) else [incoming.get("action")]
     actions = [clean_action(value) for value in incoming_actions[:5]]
@@ -8733,22 +8736,29 @@ def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: 
                 # text action remains valid; media actions are skipped rather
                 # than being misrepresented as sent.
                 comment_responses: list[str] = []
+                comment_reply_text = ""
                 for action in executable:
+                    comment_reply_text = str(action.get("commentReplyText") or comment_reply_text).strip()
                     if str(action.get("mode") or "") == "showcase":
-                        raise ClientError("ارسال ویترین فقط برای دایرکت است.", HTTPStatus.CONFLICT)
-                    text = engagement_ai_reply(records, source, rule, action) if str(action.get("mode")) == "ai_auto_reply" else str(action.get("text") or "").strip()
-                    if not text:
+                        engagement_send_showcase(account, connection, source, action.get("showcaseCards") or [])
+                        comment_responses.append("ویترین")
                         continue
-                    raw_data = engagement_event_data(source.get("raw"))
-                    comment_id = str((raw_data.get("comment") or {}).get("id") or raw_data.get("comment_id") or raw_data.get("id") or "")
-                    if not comment_id:
-                        raise ClientError("شناسهٔ کامنت برای پاسخ خودکار در وب‌هوک نیست.")
-                    engagement_box_request("/service/actions/reply_comment", "POST", {"account_id": str(account.get("remoteAccountId") or ""), "comment_id": comment_id, "message": text}, connection)
-                    comment_responses.append(text)
-                if not comment_responses:
-                    raise ClientError("ارسال فایل همراه برای کامنت پشتیبانی نمی‌شود؛ این قانون را برای دایرکت اجرا کنید.", HTTPStatus.CONFLICT)
-                response_text = "\n".join(comment_responses)
-                is_ai = any(str(action.get("mode")) == "ai_auto_reply" for action in executable)
+                    text = engagement_ai_reply(records, source, rule, action) if str(action.get("mode")) == "ai_auto_reply" else str(action.get("text") or "").strip()
+                    attachments = action.get("attachments") if isinstance(action.get("attachments"), list) else []
+                    if text:
+                        engagement_require_instagram_text_limit(text, "متن اقدام پاسخ خودکار")
+                        send_payload = {"account_id": str(account.get("remoteAccountId") or ""), "recipient_id": str(source["senderId"]), "message": text}
+                        if action.get("buttons"): send_payload["buttons"] = action["buttons"][:3]
+                        engagement_box_request("/service/actions/send_message", "POST", send_payload, connection)
+                        comment_responses.append(text)
+                    if attachments: engagement_send_rule_attachments(account, connection, source, attachments)
+                    is_ai = is_ai or str(action.get("mode")) == "ai_auto_reply"
+                comment_reply_text = comment_reply_text or "توضیحات تکمیلی در دایرکت برای شما ارسال شد."
+                raw_data = engagement_event_data(source.get("raw"))
+                comment_id = str((raw_data.get("comment") or {}).get("id") or raw_data.get("comment_id") or raw_data.get("id") or "")
+                if not comment_id: raise ClientError("شناسهٔ کامنت برای پاسخ خودکار در وب‌هوک نیست.")
+                engagement_box_request("/service/actions/reply_comment", "POST", {"account_id": str(account.get("remoteAccountId") or ""), "comment_id": comment_id, "message": comment_reply_text}, connection)
+                response_text = "\n".join(comment_responses) or comment_reply_text
             else:
                 response_texts: list[str] = []
                 is_ai = False
