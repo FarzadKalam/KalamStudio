@@ -38,6 +38,14 @@ for item in records.values():
     keyword_comments.append(item)
     if str(item.get('status') or '') not in {'new', 'auto_reply_failed', 'auto_reply_processing'}:
         continue
+    if any(
+        other.get('direction') == 'outgoing'
+        and str(other.get('parentEventId') or '') == str(item.get('eventId') or '')
+        and other.get('status') in {'sent', 'replied'}
+        for other in records.values()
+        if isinstance(other, dict)
+    ):
+        continue
     if not any(module.engagement_rule_matches(rule, item) for rule in rules):
         continue
     candidates.append(item)

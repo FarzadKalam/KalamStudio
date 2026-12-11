@@ -9714,13 +9714,22 @@ def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: 
             comment_texts: list[str] = []
             pre_dm_actions: list[dict] = []
             deferred_dm_actions: list[dict] = []
+            existing_outgoing = [
+                item for item in records.values()
+                if isinstance(item, dict)
+                and item.get("direction") == "outgoing"
+                and str(item.get("parentEventId") or "") == str(source.get("eventId") or "")
+                and item.get("status") in {"sent", "replied"}
+            ]
+            comment_reply_already_sent = any(engagement_is_comment(item) for item in existing_outgoing)
+            dm_already_sent = any(not engagement_is_comment(item) for item in existing_outgoing)
             for action in pre_gate:
                 action_mode = str(action.get("mode") or "")
                 if action_mode == "comment_reply":
                     if not comment_id:
                         raise ClientError("شناسهٔ کامنت برای پاسخ خودکار در وب‌هوک نیست.")
                     reply_text = str(action.get("text") or "").strip()
-                    if reply_text:
+                    if reply_text and not comment_reply_already_sent:
                         engagement_box_request("/service/actions/reply_comment", "POST", {"account_id": str(account.get("remoteAccountId") or ""), "comment_id": comment_id, "message": reply_text}, connection)
                         comment_texts.append(reply_text)
                     dm_text = str(action.get("dmText") or "").strip()
@@ -9733,7 +9742,7 @@ def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: 
                 else:
                     pre_dm_actions.append(action)
 
-            if is_comment and comment_id and not comment_texts:
+            if is_comment and comment_id and not comment_texts and not comment_reply_already_sent:
                 legacy_comment_reply = next((str(a.get("commentReplyText") or "").strip() for a in executable if str(a.get("commentReplyText") or "").strip()), "")
                 if legacy_comment_reply:
                     engagement_box_request("/service/actions/reply_comment", "POST", {"account_id": str(account.get("remoteAccountId") or ""), "comment_id": comment_id, "message": legacy_comment_reply}, connection)
@@ -9747,7 +9756,7 @@ def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: 
 
             is_ai = False
             max_ai_msgs = max((int(action.get("conversationMaxMessages", 5) or 5) for action in executable if str(action.get("mode")) == "ai_auto_reply"), default=0)
-            if pre_dm_actions:
+            if pre_dm_actions and not dm_already_sent:
                 dm_texts, dm_is_ai = engagement_execute_dm_actions(
                     records, source, account, connection, rule, pre_dm_actions, dm_window_open, comment_id=comment_id,
                 )
