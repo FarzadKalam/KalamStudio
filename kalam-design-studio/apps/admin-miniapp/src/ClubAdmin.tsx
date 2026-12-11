@@ -16,7 +16,7 @@ import {
   uploadClubAdminImage,
 } from "./api";
 
-type ClubView = "inbox" | "content" | "rewards" | "claims" | "settings";
+export type ClubView = "inbox" | "content" | "rewards" | "claims" | "settings";
 type Partner = {
   id: string;
   name: string;
@@ -71,10 +71,14 @@ export default function ClubAdmin({
   telegramInitData,
   onBack,
   onClassifiedsSelected,
+  onSentToSubject,
+  requestedView,
 }: {
   telegramInitData?: string;
   onBack: () => void;
   onClassifiedsSelected?: (ads: Array<{ category: "lost_found" | "hiring"; title: string; body: string; contact: string }>) => void;
+  onSentToSubject?: () => void;
+  requestedView?: ClubView;
 }) {
   const shellRef = useRef<HTMLElement>(null);
   const footerRef = useRef<HTMLElement>(null);
@@ -89,7 +93,10 @@ export default function ClubAdmin({
     observer.observe(footer);
     return () => observer.disconnect();
   }, []);
-  const [view, setView] = useState<ClubView>("inbox");
+  const [view, setView] = useState<ClubView>(requestedView ?? "inbox");
+  useEffect(() => {
+    if (requestedView) setView(requestedView);
+  }, [requestedView]);
   const [conversations, setConversations] = useState<ClubAdminConversation[]>(
     [],
   );
@@ -238,20 +245,26 @@ export default function ClubAdmin({
     const set = kind === "message" ? setArchiveMessageIds : setArchiveSubmissionIds;
     set(current => current.includes(id) ? current.filter(value => value !== id) : [...current, id]);
   };
-  const saveClubArchive = async (kind: "messages" | "submissions") => {
-    const messageIds = kind === "messages" ? archiveMessageIds : [];
-    const submissionIds = kind === "submissions" ? archiveSubmissionIds : [];
+  const saveClubArchive = async (
+    kind: "messages" | "submissions",
+    singleId?: string,
+  ) => {
+    const messageIds = kind === "messages" ? (singleId ? [singleId] : archiveMessageIds) : [];
+    const submissionIds = kind === "submissions" ? (singleId ? [singleId] : archiveSubmissionIds) : [];
     if (!messageIds.length && !submissionIds.length) return;
     const category = window.confirm("این مورد محتوای مردمی است؟ «لغو» برای متفرقه.") ? "citizen" : "misc";
     setBusy(true);
     setNotice("");
     try {
       const result = await archiveClubContent(telegramInitData, { messageIds, submissionIds }, category);
-      setArchiveMessageIds([]);
-      setArchiveSubmissionIds([]);
-      setNotice(`در آرشیو ذخیره شد${result?.mediaCount ? `؛ ${fa(result.mediaCount)} فایل هم منتقل شد.` : "."}`);
+      if (!singleId) {
+        setArchiveMessageIds([]);
+        setArchiveSubmissionIds([]);
+      }
+      onSentToSubject?.();
+      setNotice(`به گروه سوژه خبری ارسال شد${result?.mediaCount ? `؛ ${fa(result.mediaCount)} فایل هم منتقل شد.` : "."}`);
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "ذخیره در آرشیو ناموفق بود.");
+      setNotice(error instanceof Error ? error.message : "ارسال به سوژه خبری ناموفق بود.");
     } finally {
       setBusy(false);
     }
@@ -707,7 +720,7 @@ export default function ClubAdmin({
                   {archiveMessageIds.length > 0 && (
                     <div className="club-archive-actions">
                       <b>{fa(archiveMessageIds.length)} پیام انتخاب شده</b>
-                      <button className="secondary" disabled={busy} onClick={() => void saveClubArchive("messages")} type="button">ذخیره در آرشیو محتوا</button>
+                      <button className="primary" disabled={busy} onClick={() => void saveClubArchive("messages")} type="button">ارسال گروهی به سوژه خبری</button>
                     </div>
                   )}
                   {messages.map((message) => (
@@ -724,10 +737,13 @@ export default function ClubAdmin({
                             ? "سیستم"
                             : "ادمین"}
                       </b>
-                      <label className="club-archive-select">
-                        <input checked={archiveMessageIds.includes(message.id)} disabled={busy} onChange={() => toggleArchiveSelection(message.id, "message")} type="checkbox" />
-                        انتخاب برای آرشیو
-                      </label>
+                      <div className="club-archive-row-tools">
+                        <label className="club-archive-select">
+                          <input checked={archiveMessageIds.includes(message.id)} disabled={busy} onChange={() => toggleArchiveSelection(message.id, "message")} type="checkbox" />
+                          انتخاب چندتایی
+                        </label>
+                        <button className="link-button" disabled={busy} onClick={() => void saveClubArchive("messages", message.id)} type="button">ارسال تکی به سوژه خبری</button>
+                      </div>
                       <p>{message.text}</p>
                       {message.attachmentIds.length > 0 && (
                         <div className="club-media-grid">{message.attachmentIds.map(id => <ClubAttachment key={id} id={id} initData={telegramInitData} caption={message.attachmentCaptions?.[id]} />)}</div>
@@ -830,10 +846,13 @@ export default function ClubAdmin({
                     {item.attachmentId && <ClubAttachment id={item.attachmentId} initData={telegramInitData} caption={item.caption} />}
                   </div>
                 ))}
-                <label className="club-archive-select">
-                  <input checked={archiveSubmissionIds.includes(submission.id)} disabled={busy} onChange={() => toggleArchiveSelection(submission.id, "submission")} type="checkbox" />
-                  انتخاب برای آرشیو
-                </label>
+                <div className="club-archive-row-tools">
+                  <label className="club-archive-select">
+                    <input checked={archiveSubmissionIds.includes(submission.id)} disabled={busy} onChange={() => toggleArchiveSelection(submission.id, "submission")} type="checkbox" />
+                    انتخاب چندتایی
+                  </label>
+                  <button className="link-button" disabled={busy} onClick={() => void saveClubArchive("submissions", submission.id)} type="button">ارسال تکی به سوژه خبری</button>
+                </div>
                 {submission.status === "pending" && (
                   <footer>
                     <button
@@ -864,7 +883,7 @@ export default function ClubAdmin({
           {archiveSubmissionIds.length > 0 && (
             <div className="club-archive-actions">
               <b>{fa(archiveSubmissionIds.length)} محتوای انتخاب شده</b>
-              <button className="secondary" disabled={busy} onClick={() => void saveClubArchive("submissions")} type="button">ذخیره در آرشیو محتوا</button>
+              <button className="primary" disabled={busy} onClick={() => void saveClubArchive("submissions")} type="button">ارسال گروهی به سوژه خبری</button>
               {archiveSubmissionIds.length <= 4 && submissions.filter(item => archiveSubmissionIds.includes(item.id) && item.contentCategory === "classifieds").length === archiveSubmissionIds.length && onClassifiedsSelected && <button className="primary" disabled={busy} onClick={() => onClassifiedsSelected(submissions.filter(item => archiveSubmissionIds.includes(item.id)).map(item => ({ category: item.classifiedDetails?.type === "hiring" ? "hiring" : "lost_found", title: item.items.find(part => part.text)?.text?.slice(0, 80) || "", body: item.items.find(part => part.text)?.text || "", contact: item.classifiedDetails?.contact || "" })))}>ارسال ۴تایی به تصویرساز نیازمندی‌ها</button>}
             </div>
           )}
@@ -1518,7 +1537,7 @@ export default function ClubAdmin({
           </button>
         </nav>
         <button onClick={onBack} type="button">
-          بازگشت به استودیو
+          بازگشت به داشبورد
         </button>
       </footer>
     </section>

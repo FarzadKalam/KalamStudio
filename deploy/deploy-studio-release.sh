@@ -23,6 +23,9 @@ rollback() {
     if [[ -f "$backup/kalam-ai-providers.py" ]]; then
       cp -a "$backup/kalam-ai-providers.py" "$gateway_dir/kalam-ai-providers.py"
     fi
+    if [[ -f "$backup/kalam-newsroom-messenger.py" ]]; then
+      cp -a "$backup/kalam-newsroom-messenger.py" "$gateway_dir/kalam-newsroom-messenger.py"
+    fi
   fi
   if [[ -f "$backup/image-base.txt" ]]; then
     install -o kalam-design -g kalam-design -m 0640 "$backup/image-base.txt" /var/lib/kalam-design/prompts/image-base.txt
@@ -55,6 +58,7 @@ python3 -m py_compile \
 nginx -t
 python3 -m py_compile "$stage/kalam-instagram-bridge.py"
 python3 -m py_compile "$stage/kalam-ai-providers.py"
+python3 -m py_compile "$stage/kalam-newsroom-messenger.py"
 
 mkdir -p "$backup" "$web_release"
 cp -a "$gateway_dir/app.py" "$backup/app.py"
@@ -66,6 +70,9 @@ if [[ -f "$gateway_dir/kalam-ai-providers.py" ]]; then
 fi
 if [[ -f "$gateway_dir/kalam-instagram-bridge.py" ]]; then
   cp -a "$gateway_dir/kalam-instagram-bridge.py" "$backup/kalam-instagram-bridge.py"
+fi
+if [[ -f "$gateway_dir/kalam-newsroom-messenger.py" ]]; then
+  cp -a "$gateway_dir/kalam-newsroom-messenger.py" "$backup/kalam-newsroom-messenger.py"
 fi
 cp -a /var/lib/kalam-design/prompts/image-base.txt "$backup/image-base.txt"
 cp -a /var/lib/kalam-design/prompts/templates/news_story.txt "$backup/news_story.txt"
@@ -83,6 +90,7 @@ find "$web_release" -type f -exec chmod 0644 {} +
 install -o root -g root -m 0755 "$stage/kalam-design-gateway.app.py" "$gateway_dir/app.py"
 install -o root -g root -m 0644 "$stage/kalam-instagram-bridge.py" "$gateway_dir/kalam-instagram-bridge.py"
 install -o root -g root -m 0644 "$stage/kalam-ai-providers.py" "$gateway_dir/kalam-ai-providers.py"
+install -o root -g root -m 0644 "$stage/kalam-newsroom-messenger.py" "$gateway_dir/kalam-newsroom-messenger.py"
 install -d -o kalam-design -g kalam-design -m 0700 /var/lib/kalam-design/private
 if [[ ! -e /var/lib/kalam-design/private/ai-provider-keys.sqlite3 ]]; then
   install -o kalam-design -g kalam-design -m 0600 /dev/null /var/lib/kalam-design/private/ai-provider-keys.sqlite3

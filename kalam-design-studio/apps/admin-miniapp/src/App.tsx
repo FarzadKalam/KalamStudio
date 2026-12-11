@@ -2,6 +2,7 @@ import {
   ChangeEvent,
   CSSProperties,
   FormEvent,
+  ReactNode,
   useEffect,
   useMemo,
   useRef,
@@ -9,7 +10,6 @@ import {
 } from "react";
 import { VideoSceneEditor } from "./VideoSceneEditor";
 import { AiProviderKeysPanel } from "./AiProviderKeysPanel";
-import { engagementMediaIsVideo, isEngagementSystemEvent } from "./engagement-events";
 import { changeSceneDuration, scopedTimeline, sceneDuration, videoDurations, videoSeconds } from "./video-scenes";
 import { seedNextSlide, slideNewsContract, slideVisualContract, slideVisualIssue } from "./series-visuals";
 import {
@@ -47,6 +47,7 @@ import {
   NewsSeekerCategory,
   NewsSeekerItem,
   NewsSeekerSnapshot,
+  NewsroomMessage,
   NewsroomQueueEntry,
   NewsroomSource,
   PromptItem,
@@ -57,6 +58,7 @@ import {
   ReferenceSelection,
   SportCompetition,
   SportEvent,
+  UserProfileSummary,
   VideoPlatformTarget,
   VideoAsset,
   VideoAssetProfile,
@@ -160,18 +162,25 @@ import {
   manageBrowserNotifications,
   sendContentTeamSms,
   setEngagementStoryContext,
+  manageNewsroomMessages,
+  manageUserProfile,
 } from "./api";
 import { initialiseTelegram, TelegramWebApp } from "./telegram";
-import ClubAdmin from "./ClubAdmin";
+import ClubAdmin, { ClubView } from "./ClubAdmin";
 import ClubShowcaseFields, { emptyClubShowcase, restoreClubShowcase } from "./ClubShowcaseFields";
+import NewsroomMessenger, { ForwardTarget, UserAvatar } from "./NewsroomMessenger";
 
 type Brand = "kalametaze" | "golbahar" | "chenaran";
 type Canvas = "story_1080x1920" | "post_1080x1350" | "sticker_1024x1024";
 type ImageMode = "generate" | "preserve" | "reference" | "studio" | "none";
 type LogoBehavior = "system_header" | "floating_profile" | "none";
 type AppTab =
+  | "dashboard"
   | "settings"
+  | "users"
+  | "ai-settings"
   | "video"
+  | "voice"
   | "editorial"
   | "create"
   | "publish"
@@ -183,8 +192,12 @@ type AppTab =
 const ACTIVE_TAB_STORAGE_KEY = "kalam-studio-active-tab";
 const STUDIO_THEME_STORAGE_KEY = "kalam-studio-theme";
 const APP_TAB_VALUES: AppTab[] = [
+  "dashboard",
   "settings",
+  "users",
+  "ai-settings",
   "video",
+  "voice",
   "editorial",
   "create",
   "publish",
@@ -198,9 +211,9 @@ const APP_TAB_VALUES: AppTab[] = [
 function restoredActiveTab(): AppTab {
   try {
     const saved = window.localStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
-    return APP_TAB_VALUES.includes(saved as AppTab) ? (saved as AppTab) : "create";
+    return APP_TAB_VALUES.includes(saved as AppTab) ? (saved as AppTab) : "dashboard";
   } catch {
-    return "create";
+    return "dashboard";
   }
 }
 function restoredStudioTheme(): "light" | "dark" {
@@ -754,6 +767,33 @@ const toLatinDigits = (value: string) =>
     (digit) => "0123456789"["۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩".indexOf(digit) % 10],
   );
 const utf8ByteLength = (value: string) => new TextEncoder().encode(value).length;
+const DEFAULT_FOLLOW_GATE_PROMPT = "برای مشاهده کامل این محتوا، لازمه پیج کلام تازه رو فالو داشته باشین 🙏";
+const DEFAULT_FOLLOW_GATE_BUTTON = "فالو دارم ✅";
+const DEFAULT_FOLLOW_GATE_FAIL_TEXT = "هنوز فالو شما ثبت نشده است 🙏 لطفاً ابتدا پیج ما را فالو کنید و سپس دکمهٔ زیر را بزنید.";
+const DEFAULT_FOLLOW_GATE_RECHECK_BUTTON = "بررسی مجدد 🔄";
+const ENGAGEMENT_ACTION_LABELS: Record<string, string> = {
+  auto_reply: "ارسال پیام",
+  comment_reply: "پاسخ به کامنت",
+  follow_gate: "شرط فالو",
+  ai_auto_reply: "چت خودکار با AI",
+  conversation_tag: "افزودن یا حذف برچسب",
+  tag_admin: "ارجاع و اعلان به ادمین",
+  showcase: "ارسال ویترین",
+  approval: "نیازمند تأیید",
+};
+function applyEngagementActionMode(action: EngagementRule["action"], mode: string): EngagementRule["action"] {
+  if (mode === "follow_gate") {
+    return {
+      ...action,
+      mode,
+      text: action.text?.trim() ? action.text : DEFAULT_FOLLOW_GATE_PROMPT,
+      followButtonTitle: action.followButtonTitle?.trim() ? action.followButtonTitle : DEFAULT_FOLLOW_GATE_BUTTON,
+      followFailText: action.followFailText?.trim() ? action.followFailText : DEFAULT_FOLLOW_GATE_FAIL_TEXT,
+      followRecheckButtonTitle: action.followRecheckButtonTitle?.trim() ? action.followRecheckButtonTitle : DEFAULT_FOLLOW_GATE_RECHECK_BUTTON,
+    };
+  }
+  return { ...action, mode };
+}
 const formatUploadBytes = (bytes: number) => {
   if (bytes < 1024 * 1024)
     return `${toPersianDigits((bytes / 1024).toFixed(0))} کیلوبایت`;
@@ -793,9 +833,44 @@ const formatEngagementTime = (timestamp: number) =>
   }).format(new Date(timestamp * 1000));
 const subjectSourceLabel = (source?: Record<string, string>) => ({ instagram: "دایرکت/کامنت اینستاگرام", club: "پیام باشگاه", manual: "ثبت دستی", ai_editor: "ویرایشگر متنی", news_seeker: "جستجوگر خبر" }[String(source?.kind || "")] || source?.label || "سوژهٔ خبری");
 
-function BookmarkIcon() {
-  return <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round"><path d="M6 3.75A1.75 1.75 0 0 1 7.75 2h8.5A1.75 1.75 0 0 1 18 3.75V22l-6-3.8L6 22V3.75Z" /></svg>;
+function SvgIcon({ children, size = 18 }: { children: ReactNode; size?: number }) {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      {children}
+    </svg>
+  );
 }
+
+function BookmarkIcon() {
+  return <SvgIcon size={17}><path d="M6 3.75A1.75 1.75 0 0 1 7.75 2h8.5A1.75 1.75 0 0 1 18 3.75V22l-6-3.8L6 22V3.75Z" /></SvgIcon>;
+}
+const IconMenu = () => <SvgIcon size={20}><path d="M4 6h16M4 12h16M4 18h16" /></SvgIcon>;
+const IconClose = () => <SvgIcon size={19}><path d="M18 6 6 18M6 6l12 12" /></SvgIcon>;
+const IconHome = () => <SvgIcon size={19}><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z" /></SvgIcon>;
+const IconArrowRight = () => <SvgIcon size={18}><path d="M5 12h14M13 6l6 6-6 6" /></SvgIcon>;
+const IconSubjects = () => <SvgIcon size={20}><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /><path d="M8 9h8M8 13h5" /></SvgIcon>;
+const IconEdit = () => <SvgIcon size={20}><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></SvgIcon>;
+const IconImage = () => <SvgIcon size={20}><rect x="3" y="3" width="18" height="18" rx="3" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="m21 15-5-5L5 21" /></SvgIcon>;
+const IconVideo = () => <SvgIcon size={20}><rect x="2" y="5" width="15" height="14" rx="2.5" /><path d="m17 10 5-3v10l-5-3z" /></SvgIcon>;
+const IconMic = () => <SvgIcon size={20}><rect x="9" y="2" width="6" height="11" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8" /></SvgIcon>;
+const IconScissors = () => <SvgIcon size={20}><circle cx="6" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M20 4 8.1 15.9M14.5 14.5 20 20M8.1 8.1 12 12" /></SvgIcon>;
+const IconSliders = () => <SvgIcon size={20}><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" /></SvgIcon>;
+const IconInbox = () => <SvgIcon size={20}><path d="M4 4h16v12h-4l-2 3h-4l-2-3H4z" /><path d="m4 4 3-1h10l3 1" /></SvgIcon>;
+const IconComment = () => <SvgIcon size={20}><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" /></SvgIcon>;
+const IconBolt = () => <SvgIcon size={20}><path d="M13 2 3 14h8l-1 8 10-12h-8z" /></SvgIcon>;
+const IconRadar = () => <SvgIcon size={20}><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="4" /><path d="M12 12 18 6" /></SvgIcon>;
+const IconNewspaper = () => <SvgIcon size={20}><path d="M4 4h14v16H6a2 2 0 0 1-2-2V4z" /><path d="M18 8h2a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2M8 8h6M8 12h6M8 16h4" /></SvgIcon>;
+const IconQueue = () => <SvgIcon size={20}><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01" /></SvgIcon>;
+const IconSend = () => <SvgIcon size={20}><path d="m22 2-7 20-4-9-9-4z" /><path d="M22 2 11 13" /></SvgIcon>;
+const IconClub = () => <SvgIcon size={20}><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" /></SvgIcon>;
+const IconAward = () => <SvgIcon size={20}><circle cx="12" cy="8" r="6" /><path d="m15.47 12.9 1.53 8.1-5-3-5 3 1.53-8.1" /></SvgIcon>;
+const IconLibrary = () => <SvgIcon size={20}><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /></SvgIcon>;
+const IconHistory = () => <SvgIcon size={17}><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5M12 7v5l3 2" /></SvgIcon>;
+const IconUsers = () => <SvgIcon size={20}><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87M19 8v6M22 11h-6" /></SvgIcon>;
+const IconSettings = () => <SvgIcon size={20}><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></SvgIcon>;
+const IconSun = () => <SvgIcon size={18}><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" /></SvgIcon>;
+const IconMoon = () => <SvgIcon size={18}><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" /></SvgIcon>;
+const IconLogout = () => <SvgIcon size={18}><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" /></SvgIcon>;
 
 const pushKeyBytes = (key: string) => {
   const padded = `${key}${"=".repeat((4 - key.length % 4) % 4)}`.replace(/-/g, "+").replace(/_/g, "/");
@@ -2300,6 +2375,7 @@ function EngagementComments({
   loadingMore,
   onLoadMore,
   onOpenPost,
+  onPostRule,
 }: {
   accounts: EngagementAccount[];
   inbox: EngagementInboxItem[];
@@ -2328,6 +2404,7 @@ function EngagementComments({
   loadingMore: boolean;
   onLoadMore: () => void;
   onOpenPost: (eventId: string) => void;
+  onPostRule?: (post: EngagementInboxItem) => void;
 }) {
   const [selectedMediaId, setSelectedMediaId] = useState("");
   const [replyTo, setReplyTo] = useState("");
@@ -2501,6 +2578,15 @@ function EngagementComments({
               >
                 مشاهده در اینستاگرام ↗
               </a>
+            )}
+            {onPostRule && selected.latest.mediaId && (
+              <button
+                className="secondary comment-post-rule-button"
+                onClick={() => onPostRule(selected.latest)}
+                type="button"
+              >
+                تنظیم قانون پاسخ این پست
+              </button>
             )}
           </section>
         </article>
@@ -2886,7 +2972,7 @@ function EngagementMessageMedia({ item }: { item: EngagementInboxItem }) {
   if (type === "story_reply")
     return <section className="story-reply-context">
       <small>↪ پاسخ به این استوری</small>
-      {url ? <a href={mediaLink} rel="noreferrer" target="_blank"><StoryPreviewMedia item={item} /></a> : permalink ? <a className="shared-media-link" href={permalink} rel="noreferrer" target="_blank">مشاهدهٔ این استوری</a> : <span className="story-reply-placeholder">▯</span>}
+      {url ? <a href={mediaLink} rel="noreferrer" target="_blank"><img src={item.mediaThumbnail || url} alt="استوری‌ای که کاربر به آن پاسخ داده است" /></a> : permalink ? <a className="shared-media-link" href={permalink} rel="noreferrer" target="_blank">مشاهدهٔ این استوری</a> : <span className="story-reply-placeholder">▯</span>}
       <b>{item.mediaCaption || "استوری"}</b>
       <time>{formatEngagementTime(item.storyPublishedAt || item.receivedAt)}</time>
     </section>;
@@ -2896,8 +2982,8 @@ function EngagementMessageMedia({ item }: { item: EngagementInboxItem }) {
     const sharedLink = permalink || item.mediaUrl || url;
     return <section className="shared-media-card">{url ? <a className="engagement-message-media-link" href={sharedLink} rel="noreferrer" target="_blank"><img className="engagement-message-media" src={item.mediaThumbnail || url} alt="محتوای اشتراک‌گذاری‌شده" /></a> : <span className="shared-media-placeholder" aria-hidden="true">{type.includes("reel") ? "▶" : "↗"}</span>}{sharedLink ? <a className="shared-media-link" href={sharedLink} rel="noreferrer" target="_blank">مشاهدهٔ پست یا استوری پیوست‌شده</a> : <small className="engagement-media-label">محتوای اشتراک‌گذاری‌شده</small>}{item.mediaCaption && <small>{item.mediaCaption}</small>}</section>;
   }
-  if (type.includes("video") || type.includes("reel") || engagementMediaIsVideo(url))
-    return url ? <video className="engagement-message-media" controls playsInline preload="metadata" poster={engagementMediaIsVideo(item.mediaThumbnail) ? undefined : item.mediaThumbnail} src={url} /> : <small className="engagement-media-label">ویدئو / ریلز</small>;
+  if (type.includes("video") || type.includes("reel"))
+    return url ? <video className="engagement-message-media" controls playsInline preload="metadata" poster={item.mediaThumbnail} src={url} /> : <small className="engagement-media-label">ویدئو / ریلز</small>;
   if (url && (type.includes("image") || type.includes("photo") || type.includes("sticker") || type.includes("story") || type.includes("share")))
     return <a className="engagement-message-media-link" href={item.mediaUrl || url} rel="noreferrer" target="_blank"><img className="engagement-message-media" src={item.mediaThumbnail || url} alt={type === "story_reply" ? "استوریِ پاسخ‌داده‌شده" : type === "share" ? "محتوای اشتراک‌گذاری‌شده" : "رسانهٔ پیام"} /></a>;
   return <small className="engagement-media-label">{type === "share" ? "پست یا استوری اشتراک‌گذاری‌شده" : type || "پیوست پیام"}{item.mediaUrl ? " · برای مشاهده لمس کنید" : ""}</small>;
@@ -2912,6 +2998,13 @@ function EngagementMessageButton({ item }: { item: EngagementInboxItem }) {
       {item.buttonPayload && <small>مقدار: {item.buttonPayload}</small>}
     </div>
   );
+}
+
+function isEngagementSystemEvent(item: EngagementInboxItem) {
+  const eventType = (item.eventType ?? "").toLowerCase();
+  // Action callbacks and reaction receipts are delivery metadata from BoxAPI,
+  // not a conversation created by an Instagram user.
+  return eventType.startsWith("action.") || eventType === "message_reactions";
 }
 
 function engagementMessageSummary(item: EngagementInboxItem) {
@@ -2937,9 +3030,9 @@ function isStoryReplyItem(item: EngagementInboxItem) {
 function StoryPreviewMedia({ item }: { item: EngagementInboxItem }) {
   const source = item.mediaThumbnail || item.mediaUrl || "";
   const type = (item.mediaType ?? "").toLowerCase();
-  const video = Boolean(item.mediaUrl) && (type.includes("video") || type.includes("reel") || engagementMediaIsVideo(item.mediaUrl)) || engagementMediaIsVideo(source);
+  const video = type.includes("video") || type.includes("reel") || /\.(mp4|mov|webm|m4v)(?:\?|$)/i.test(source);
   if (!source) return <span aria-hidden="true">▯</span>;
-  return video ? <video muted playsInline preload="metadata" poster={item.mediaThumbnail && !engagementMediaIsVideo(item.mediaThumbnail) ? item.mediaThumbnail : undefined} src={item.mediaUrl || item.mediaThumbnail} /> : <img loading="lazy" src={source} alt="استوری" />;
+  return video ? <video muted playsInline preload="metadata" poster={item.mediaThumbnail && !/\.(mp4|mov|webm|m4v)(?:\?|$)/i.test(item.mediaThumbnail) ? item.mediaThumbnail : undefined} src={item.mediaUrl || item.mediaThumbnail} /> : <img loading="lazy" src={source} alt="استوری" />;
 }
 
 function EngagementMessenger({
@@ -4007,6 +4100,7 @@ function NewsSeekerWorkspace({
   onQueueDraft,
   onQueueProject,
   onBack,
+  requestedView,
 }: {
   snapshots: NewsSeekerSnapshot[];
   items: NewsSeekerItem[];
@@ -4028,8 +4122,12 @@ function NewsSeekerWorkspace({
   onQueueDraft: (entry: NewsroomQueueEntry) => void;
   onQueueProject: (entry: NewsroomQueueEntry) => void;
   onBack: () => void;
+  requestedView?: "suggestions" | "all" | "queue" | "published" | "sources";
 }) {
-  const [deskView, setDeskView] = useState<"suggestions" | "all" | "queue" | "published" | "sources">("suggestions");
+  const [deskView, setDeskView] = useState<"suggestions" | "all" | "queue" | "published" | "sources">(requestedView ?? "suggestions");
+  useEffect(() => {
+    if (requestedView) setDeskView(requestedView);
+  }, [requestedView]);
   const [footerMenuOpen, setFooterMenuOpen] = useState(false);
   const visible = snapshots.filter(
     (snapshot) =>
@@ -4144,7 +4242,7 @@ function NewsSeekerWorkspace({
           </p>
         </div>
         <button className="secondary" onClick={onBack} type="button">
-          بازگشت به استودیو
+          بازگشت به داشبورد
         </button>
       </div>
       <div className="news-seeker-body">
@@ -4684,7 +4782,7 @@ function ProjectReferenceGrid({ assets, selectedIds, canSelect, onToggle, onDele
   </>;
 }
 
-function VideoMakerWorkspace({ brand, telegramInitData, openProjectId, onProjectOpened }: { brand: Brand; telegramInitData?: string; openProjectId?: string; onProjectOpened?: () => void }) {
+function VideoMakerWorkspace({ brand, telegramInitData, openProjectId, onProjectOpened, videoSeed }: { brand: Brand; telegramInitData?: string; openProjectId?: string; onProjectOpened?: () => void; videoSeed?: { seedId: string; title: string; body: string; source: string } }) {
   const [workspaceTab, setWorkspaceTab] = useState<"video" | "voice">("video");
   const [draftProjectId, setDraftProjectId] = useState<string>(() => crypto.randomUUID());
   const [continuityKey, setContinuityKey] = useState<string>(() => crypto.randomUUID());
@@ -4752,6 +4850,39 @@ function VideoMakerWorkspace({ brand, telegramInitData, openProjectId, onProject
         ),
       );
   }, [openProjectId, telegramInitData]);
+  useEffect(() => {
+    if (!videoSeed?.seedId) return;
+    setWorkspaceTab("video");
+    setActiveProject(undefined);
+    setContinuationParent("");
+    setMonitorEnabled(true);
+    setMonitorMode("text");
+    setMonitorText(videoSeed.title || videoSeed.body.slice(0, 140));
+    setVideoAdditionalInstructions(videoSeed.source ? `مرجع خبر: ${videoSeed.source}` : "");
+    const leadPresenter = presenterIds[0] || "kamran";
+    setLines([
+      {
+        id: crypto.randomUUID(),
+        presenterId: leadPresenter,
+        text: (videoSeed.body || videoSeed.title).slice(0, 800),
+        shot: "medium",
+        durationSeconds,
+      },
+    ]);
+    setTimeline([
+      {
+        id: crypto.randomUUID(),
+        startSecond: 0,
+        endSecond: durationSeconds,
+        description: (videoSeed.title || videoSeed.body).slice(0, 220),
+        motionStyle: "headline",
+        motionPosition: "bottom",
+        motionAnimation: "fade",
+      },
+    ]);
+    setVideoPrompt(undefined);
+    setError("");
+  }, [videoSeed?.seedId]);
   useEffect(() => {
     if (!activeProject || ["completed", "failed", "cancelled"].includes(activeProject.state)) return;
     const timer = window.setInterval(() => void refresh(), 5000);
@@ -5276,6 +5407,32 @@ function App() {
   const [accessState, setAccessState] = useState<
     "unknown" | "owner" | "active" | "pending" | "revoked" | "rejected"
   >("unknown");
+  const [accessRole, setAccessRole] = useState<"owner" | "admin" | "member">("member");
+  const isOwner = accessState === "owner";
+  const isAdmin = isOwner || (accessState === "active" && accessRole === "admin");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [requestedNewsView, setRequestedNewsView] = useState<"suggestions" | "all" | "queue" | "published" | "sources" | undefined>();
+  const [requestedClubView, setRequestedClubView] = useState<ClubView | undefined>();
+  const [currentUserId, setCurrentUserId] = useState("");
+  const [currentProfile, setCurrentProfile] = useState<UserProfileSummary>();
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [profileDisplayDraft, setProfileDisplayDraft] = useState("");
+  const [profileAvatarFile, setProfileAvatarFile] = useState<File | null>(null);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [profileError, setProfileError] = useState("");
+  const [subjectsUnreadCount, setSubjectsUnreadCount] = useState(0);
+  const [newsroomRefreshSignal, setNewsroomRefreshSignal] = useState(0);
+  const [videoSeed, setVideoSeed] = useState<{ seedId: string; title: string; body: string; source: string } | undefined>();
+  const [profileAvatarPreviewUrl, setProfileAvatarPreviewUrl] = useState("");
+  useEffect(() => {
+    if (!profileAvatarFile) {
+      setProfileAvatarPreviewUrl("");
+      return undefined;
+    }
+    const url = URL.createObjectURL(profileAvatarFile);
+    setProfileAvatarPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [profileAvatarFile]);
   const [webSessionChecked, setWebSessionChecked] = useState(false);
   const [webLoginMode, setWebLoginMode] = useState<"phone" | "username">("phone");
   const [webLoginPhone, setWebLoginPhone] = useState("");
@@ -5596,7 +5753,25 @@ function App() {
     getWebSession()
       .then((session) => {
         if (!session) return;
+        setCurrentUserId(session.userId);
         setAccessState(session.access as typeof accessState);
+        setAccessRole(
+          session.access === "owner"
+            ? "owner"
+            : session.role === "admin"
+              ? "admin"
+              : "member",
+        );
+        if (session.displayName || session.avatarUrl) {
+          setCurrentProfile({
+            chatId: session.userId,
+            displayName: session.displayName || session.username || session.userId,
+            firstName: session.firstName,
+            lastName: session.lastName,
+            username: session.username,
+            avatarUrl: session.avatarUrl,
+          });
+        }
       })
       .finally(() => setWebSessionChecked(true));
   }, []);
@@ -5669,6 +5844,52 @@ function App() {
       ),
     [archiveCategory, archiveState, contentProjects],
   );
+  const engagementDmNewCount = useMemo(
+    () =>
+      engagementInbox.filter(
+        (item) =>
+          !isInstagramComment(item) &&
+          item.direction !== "outgoing" &&
+          item.status === "new",
+      ).length,
+    [engagementInbox],
+  );
+  const engagementCommentNewCount = useMemo(
+    () =>
+      engagementInbox.filter(
+        (item) =>
+          isInstagramComment(item) &&
+          item.direction !== "outgoing" &&
+          item.status === "new",
+      ).length,
+    [engagementInbox],
+  );
+  function navigateToTab(
+    tab: AppTab,
+    options?: {
+      library?: LibraryTab;
+      engagement?: "inbox" | "comments" | "rules" | "settings";
+      news?: "suggestions" | "all" | "queue" | "published" | "sources";
+      club?: ClubView;
+    },
+  ) {
+    if (!isAdmin && (tab === "users" || tab === "ai-settings" || tab === "settings")) {
+      return;
+    }
+    if (options?.library) setLibraryTab(options.library);
+    if (options?.engagement) {
+      if (options.engagement === "settings" && !isAdmin) {
+        setEngagementView("inbox");
+      } else {
+        setEngagementView(options.engagement);
+      }
+    }
+    if (options?.news) setRequestedNewsView(options.news);
+    if (options?.club) setRequestedClubView(options.club);
+    setDrawerOpen(false);
+    setActiveTab(tab);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
   const filePreviews = useMemo(
     () => files.map((file) => ({ file, url: URL.createObjectURL(file) })),
     [files],
@@ -6225,7 +6446,24 @@ function App() {
     getAccessSession(telegram?.initData)
       .then((session) => {
         if (session) {
+          setCurrentUserId(session.userId);
           setAccessState(session.access as typeof accessState);
+          setAccessRole(
+            session.access === "owner"
+              ? "owner"
+              : session.role === "admin"
+                ? "admin"
+                : "member",
+          );
+          if (session.displayName || session.avatarUrl) {
+            setCurrentProfile({
+              chatId: session.userId,
+              displayName: session.displayName || session.userId,
+              firstName: session.firstName,
+              lastName: session.lastName,
+              avatarUrl: session.avatarUrl,
+            });
+          }
           if (["owner", "active"].includes(session.access)) {
             manageAccess(telegram?.initData, "list").then((view) => {
               if (view) setAccessView(view);
@@ -6235,6 +6473,175 @@ function App() {
       })
       .catch(() => setAccessState("unknown"));
   }, [telegram?.initData]);
+
+  async function refreshNewsroomUnread() {
+    if (!["owner", "active"].includes(accessState)) return;
+    try {
+      const res = await manageNewsroomMessages(telegram?.initData, "unread");
+      if (res) setSubjectsUnreadCount(res.unreadCount);
+    } catch {
+      // Non-blocking badge sync.
+    }
+  }
+
+  async function refreshMyProfile() {
+    if (!["owner", "active"].includes(accessState)) return;
+    try {
+      const res = await manageUserProfile(telegram?.initData, "get");
+      if (res?.profile) {
+        setCurrentProfile(res.profile);
+        setCurrentUserId(res.profile.chatId);
+      }
+      if (res?.users) setAccessView((cur) => ({ ...cur, users: res.users }));
+    } catch {
+      // Ignore transient profile refresh failures.
+    }
+  }
+
+  async function saveMyProfile(event: FormEvent) {
+    event.preventDefault();
+    if (!profileDisplayDraft.trim() && !profileAvatarFile) return;
+    setProfileBusy(true);
+    setProfileError("");
+    try {
+      const res = await manageUserProfile(telegram?.initData, "update", {
+        displayName: profileDisplayDraft.trim() || undefined,
+        avatar: profileAvatarFile ?? undefined,
+      });
+      if (res?.profile) setCurrentProfile(res.profile);
+      if (res?.users) setAccessView((cur) => ({ ...cur, users: res.users }));
+      setProfileAvatarFile(null);
+      setProfileModalOpen(false);
+      setNewsroomRefreshSignal((n) => n + 1);
+    } catch (error) {
+      setProfileError(error instanceof Error ? error.message : "ذخیره پروفایل ناموفق بود.");
+    } finally {
+      setProfileBusy(false);
+    }
+  }
+
+  async function removeMyAvatar() {
+    setProfileBusy(true);
+    setProfileError("");
+    try {
+      const res = await manageUserProfile(telegram?.initData, "update", { removeAvatar: true });
+      if (res?.profile) setCurrentProfile(res.profile);
+      if (res?.users) setAccessView((cur) => ({ ...cur, users: res.users }));
+      setNewsroomRefreshSignal((n) => n + 1);
+    } catch (error) {
+      setProfileError(error instanceof Error ? error.message : "حذف آواتار ناموفق بود.");
+    } finally {
+      setProfileBusy(false);
+    }
+  }
+
+  async function forwardNewsroomMessage(message: NewsroomMessage, target: ForwardTarget) {
+    const cleanTitle = (message.title || message.body.split("\n")[0] || "").trim().slice(0, 140);
+    const cleanBody = (message.body || message.title || "").trim();
+    const originText = message.forwardOrigin || message.sourceLabel || message.senderName;
+
+    if (target === "editorial") {
+      const combined = [
+        message.title,
+        message.body,
+        originText ? `منبع: ${originText}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      setActiveContentProject(undefined);
+      setEditorialRawText(combined);
+      setEditorialArticle({
+        title: cleanTitle,
+        body: cleanBody,
+        source: originText,
+        caption: cleanBody,
+      });
+      setReporterOutput("");
+      setEditorialError("");
+      setEditorialNotice(`محتوای ارسالی «${message.senderName}» در فیلدهای ویرایشگر قرار گرفت.`);
+      navigateToTab("editorial");
+      return;
+    }
+
+    if (target === "create") {
+      startNewDesign();
+      setTemplateGroup("news");
+      setTemplate("news_story");
+      setCanvas("story_1080x1920");
+      const imageAttachments = message.attachments.filter((att) => att.kind === "image" && att.url);
+      const downloadedFiles: File[] = [];
+      for (const att of imageAttachments.slice(0, 4)) {
+        try {
+          const resp = await fetch(att.url);
+          if (!resp.ok) continue;
+          const blob = await resp.blob();
+          downloadedFiles.push(new File([blob], att.filename || "news-image.jpg", { type: blob.type || att.mimeType || "image/jpeg" }));
+        } catch {
+          // Ignore individual attachment fetch failure and keep text fields populated.
+        }
+      }
+      if (downloadedFiles.length) {
+        setFiles(downloadedFiles);
+        setImageMode("reference");
+      } else {
+        setImageMode("generate");
+      }
+      setContent((current) => ({
+        ...current,
+        title: cleanTitle,
+        caption: cleanBody || cleanTitle,
+        source: originText,
+      }));
+      navigateToTab("create");
+      return;
+    }
+
+    if (target === "video") {
+      setVideoSeed({
+        seedId: crypto.randomUUID(),
+        title: cleanTitle,
+        body: cleanBody,
+        source: originText,
+      });
+      navigateToTab("video");
+      return;
+    }
+
+    if (target === "publish") {
+      if (message.contentProjectId) {
+        await openContentProject(message.contentProjectId, "publish");
+        return;
+      }
+      const draftBody = [
+        message.title,
+        "",
+        message.body,
+        originText ? `\nمنبع: ${originText}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const created = await createContentProject(telegram?.initData, {
+        brand,
+        rawText: cleanBody || cleanTitle,
+        category: "news",
+        source: { kind: message.sourceKey || "manual", label: message.sourceLabel || "" },
+        article: {
+          title: cleanTitle,
+          body: cleanBody,
+          caption: draftBody,
+          source: originText,
+        },
+      });
+      if (created?.project) {
+        setActiveContentProject(created.project);
+        setPublishSiteArticle(created.project.article ?? {});
+        setPublishSiteTags(created.project.article?.tags ?? "");
+      }
+      setPublishDraftText(importedPublishRichText(draftBody));
+      setPublishError("");
+      navigateToTab("publish");
+    }
+  }
 
   useEffect(() => {
     if (!telegram?.initData || !draftId) return;
@@ -6274,12 +6681,13 @@ function App() {
   }, [telegram?.initData, draftId]);
 
   async function refreshAccess(
-    action: "list" | "add" | "approve" | "reject" | "revoke" | "set_contact",
+    action: "list" | "add" | "approve" | "reject" | "revoke" | "set_contact" | "set_role",
     chatId = "",
     workPhone = "",
+    role: "admin" | "member" = "member",
   ) {
     try {
-      const view = await manageAccess(telegram?.initData, action, chatId, workPhone);
+      const view = await manageAccess(telegram?.initData, action, chatId, workPhone, role);
       if (view) setAccessView(view);
       if (action === "add") setChatIdToAdd("");
     } catch {
@@ -6619,7 +7027,7 @@ function App() {
     }
   }
 
-  async function saveEditorialProject(forceNew = false): Promise<ContentProject | undefined> {
+  async function saveEditorialProject(forceNew = false, saveToSubject = false): Promise<ContentProject | undefined> {
     setEditorialSaving(true);
     setEditorialError("");
     setEditorialNotice("");
@@ -6637,6 +7045,7 @@ function App() {
             imageMode: imageMode ?? "generate",
           }),
         ),
+        ...(saveToSubject ? { saveToSubject: true, source: { kind: "ai_editor", label: "ویرایشگر متن AI" } } : {}),
       };
       const result = activeContentProject && !forceNew
         ? await updateContentProject(
@@ -6662,13 +7071,19 @@ function App() {
       );
       setEditorialExtractedText("");
       setEditorialNotice(
-        activeContentProject && !forceNew
-          ? "changed" in result && result.changed
-            ? "نسخهٔ جدید ذخیره شد."
-            : "تغییری برای ذخیره وجود نداشت."
-          : "پروژهٔ محتوا ایجاد و ذخیره شد.",
+        saveToSubject
+          ? "متن ویرایش‌شده به گروه سوژه خبری ارسال شد."
+          : activeContentProject && !forceNew
+            ? "changed" in result && result.changed
+              ? "نسخهٔ جدید ذخیره شد."
+              : "تغییری برای ذخیره وجود نداشت."
+            : "پروژهٔ محتوا ایجاد و ذخیره شد.",
       );
       await refreshContentProjects();
+      if (saveToSubject) {
+        setNewsroomRefreshSignal((n) => n + 1);
+        void refreshNewsroomUnread();
+      }
       return result.project;
     } catch (error) {
       setEditorialError(
@@ -6683,9 +7098,9 @@ function App() {
   }
 
   async function saveEditorialToArchive() {
-    const project = await saveEditorialProject();
+    const project = await saveEditorialProject(false, true);
     if (!project) return;
-    setActiveTab("subjects");
+    navigateToTab("subjects");
   }
 
   async function runReporter() {
@@ -6980,14 +7395,18 @@ function App() {
         telegram?.initData,
         project.contentProjectId,
         activeJob.requestId,
+        !openPublish,
       );
       if (!imported?.project || !imported.media)
         throw new Error("فایل نهایی تصویر برای انتشار آماده نشد.");
       project = imported.project;
       setActiveContentProject(project);
-      setEditorialNotice("تصویر و متن آن در آرشیو محتوا ذخیره شد.");
+      setEditorialNotice("تصویر و متن آن در آرشیو و گروه سوژه خبری ذخیره شد.");
       if (!openPublish) {
         await refreshContentProjects();
+        setNewsroomRefreshSignal((n) => n + 1);
+        void refreshNewsroomUnread();
+        navigateToTab("subjects");
         return;
       }
       setPublishDraftText(importedPublishRichText(packageData.caption));
@@ -8362,7 +8781,7 @@ function App() {
   // replacing state would make already loaded history visibly disappear.
   function mergeEngagementInboxItems(items: EngagementInboxItem[], nextCursor?: number) {
     setEngagementInbox((current) =>
-      Array.from(new Map([...current, ...items].filter((item) => !isEngagementSystemEvent(item)).map((item) => [item.eventId, item])).values())
+      Array.from(new Map([...current, ...items].map((item) => [item.eventId, item])).values())
         .sort((left, right) => right.receivedAt - left.receivedAt),
     );
     if (nextCursor) {
@@ -8527,6 +8946,7 @@ function App() {
   }
 
   async function createStarterEngagementRule() {
+    setRuleAttachmentUploads([]);
     setEditingEngagementRule({
       ruleId: "",
       name: "قانون پاسخ‌گویی جدید",
@@ -8611,7 +9031,32 @@ function App() {
       const actions = (editingEngagementRule.actions?.length
         ? editingEngagementRule.actions
         : [editingEngagementRule.action]
-      ).filter((action) => action.mode && !["approval", "ai_suggestion"].includes(action.mode) && (action.text.trim() || (action.attachments?.length ?? 0) > 0 || (action.showcaseCards?.length ?? 0) > 0 || ["tag_admin", "conversation_tag"].includes(action.mode)));
+      )
+        .filter((action) => action.mode && !["approval", "ai_suggestion"].includes(action.mode))
+        .filter((action) => {
+          if (action.mode === "comment_reply") {
+            return Boolean(action.text.trim() || action.dmText?.trim() || action.likeComment);
+          }
+          if (action.mode === "follow_gate") {
+            return Boolean(action.text.trim());
+          }
+          return Boolean(
+            action.text.trim() ||
+            (action.attachments?.length ?? 0) > 0 ||
+            (action.showcaseCards?.length ?? 0) > 0 ||
+            ["tag_admin", "conversation_tag"].includes(action.mode),
+          );
+        })
+        .map((action) =>
+          action.mode === "follow_gate"
+            ? {
+                ...action,
+                followButtonTitle: action.followButtonTitle?.trim() || DEFAULT_FOLLOW_GATE_BUTTON,
+                followFailText: action.followFailText?.trim() || DEFAULT_FOLLOW_GATE_FAIL_TEXT,
+                followRecheckButtonTitle: action.followRecheckButtonTitle?.trim() || DEFAULT_FOLLOW_GATE_RECHECK_BUTTON,
+              }
+            : action,
+        );
       if (!actions.length) throw new Error("حداقل یک اقدام معتبر برای قانون وارد کنید.");
       const result = await manageEngagementRules(
         telegram?.initData,
@@ -8620,6 +9065,7 @@ function App() {
       );
       if (result) {
         setEngagementRules(result.rules);
+        setRuleAttachmentUploads([]);
         setEditingEngagementRule(undefined);
       }
     } catch (error) {
@@ -8844,20 +9290,22 @@ function App() {
     }
     setEngagementBusy(true);
     setEngagementError("");
+    const completedIds: string[] = [];
     try {
       const uploaded: NonNullable<EngagementRule["action"]["attachments"]> = [];
       for (const file of files.slice(0, 5)) {
         const uploadId = `${actionIndex}:${file.name}:${file.lastModified}:${crypto.randomUUID()}`;
         setRuleAttachmentUploads((current) => [...current, { id: uploadId, file, loaded: 0, total: file.size, status: "uploading" }]);
         const result = await uploadEngagementRuleAttachment(telegram?.initData, accountId, file, (loaded, total) => setRuleAttachmentUploads((current) => current.map((item) => item.id === uploadId ? { ...item, loaded, total, status: "uploading" } : item)));
-        setRuleAttachmentUploads((current) => current.map((item) => item.id === uploadId ? { ...item, loaded: file.size, total: file.size, status: "completed" } : item));
+        completedIds.push(uploadId);
         if (result?.attachment) uploaded.push(result.attachment);
       }
       const actions = editingEngagementRule.actions?.length ? editingEngagementRule.actions : [editingEngagementRule.action];
       const next = actions.map((action, index) => index === actionIndex ? { ...action, attachments: [...(action.attachments ?? []), ...uploaded].slice(0, 5) } : action);
       setEditingEngagementRule({ ...editingEngagementRule, action: next[0], actions: next });
+      setRuleAttachmentUploads((current) => current.filter((item) => !completedIds.includes(item.id)));
     } catch (error) {
-      setRuleAttachmentUploads((current) => current.map((item) => item.status === "uploading" ? { ...item, status: "failed", error: error instanceof Error ? error.message : "بارگذاری ناموفق بود." } : item));
+      setRuleAttachmentUploads((current) => current.map((item) => item.status === "uploading" && item.id.startsWith(`${actionIndex}:`) ? { ...item, status: "failed", error: error instanceof Error ? error.message : "بارگذاری ناموفق بود." } : item));
       setEngagementError(error instanceof Error ? error.message : "بارگذاری فایل همراه ناموفق بود.");
     } finally {
       setEngagementBusy(false);
@@ -9057,8 +9505,10 @@ function App() {
           (item) => item.contentProjectId !== result.project.contentProjectId,
         ),
       ]);
-      setSubjectNotice(result.duplicate ? "این پیام پیش‌تر در سوژه خبری ذخیره شده بود." : "پیام با موفقیت در سوژه خبری ذخیره شد.");
-      setActiveTab("subjects");
+      setSubjectNotice(result.duplicate ? "این پیام پیش‌تر در سوژه خبری ذخیره شده بود." : "پیام با موفقیت به گروه سوژه خبری ارسال شد.");
+      setNewsroomRefreshSignal((n) => n + 1);
+      void refreshNewsroomUnread();
+      navigateToTab("subjects");
     } catch (error) {
       setSubjectError(error instanceof Error ? error.message : "ذخیره‌سازی پیام در سوژه خبری ناموفق بود.");
       setEngagementError(
@@ -9091,8 +9541,10 @@ function App() {
             ),
         ),
       ]);
-      setSubjectNotice(result.duplicate ? "پیام‌های انتخاب‌شده پیش‌تر ذخیره شده بودند." : "پیام‌های انتخاب‌شده با موفقیت در سوژه خبری ذخیره شدند.");
-      setActiveTab("subjects");
+      setSubjectNotice(result.duplicate ? "پیام‌های انتخاب‌شده پیش‌تر ذخیره شده بودند." : "پیام‌های انتخاب‌شده با موفقیت به گروه سوژه خبری ارسال شدند.");
+      setNewsroomRefreshSignal((n) => n + 1);
+      void refreshNewsroomUnread();
+      navigateToTab("subjects");
     } catch (error) {
       setSubjectError(error instanceof Error ? error.message : "ذخیره‌سازی گروهی در سوژه خبری ناموفق بود.");
       setEngagementError(
@@ -9183,7 +9635,25 @@ function App() {
       );
       if (!session || !["owner", "active"].includes(session.access))
         throw new Error("این حساب دسترسی فعال به استودیو ندارد.");
+      setCurrentUserId(session.userId);
       setAccessState(session.access as typeof accessState);
+      setAccessRole(
+        session.access === "owner"
+          ? "owner"
+          : session.role === "admin"
+            ? "admin"
+            : "member",
+      );
+      if (session.displayName || session.avatarUrl) {
+        setCurrentProfile({
+          chatId: session.userId,
+          displayName: session.displayName || session.username || session.userId,
+          firstName: session.firstName,
+          lastName: session.lastName,
+          username: session.username,
+          avatarUrl: session.avatarUrl,
+        });
+      }
       setWebLoginPassword("");
     } catch (error) {
       setWebLoginError(
@@ -9208,7 +9678,24 @@ function App() {
       const session = await verifyWebLoginOtp(webLoginPhone, webLoginOtp, rememberWebLogin);
       if (!session || !["owner", "active"].includes(session.access))
         throw new Error("این حساب دسترسی فعال به استودیو ندارد.");
+      setCurrentUserId(session.userId);
       setAccessState(session.access as typeof accessState);
+      setAccessRole(
+        session.access === "owner"
+          ? "owner"
+          : session.role === "admin"
+            ? "admin"
+            : "member",
+      );
+      if (session.displayName || session.avatarUrl) {
+        setCurrentProfile({
+          chatId: session.userId,
+          displayName: session.displayName || session.userId,
+          firstName: session.firstName,
+          lastName: session.lastName,
+          avatarUrl: session.avatarUrl,
+        });
+      }
       setWebLoginOtp("");
     } catch (error) {
       setWebLoginError(error instanceof Error ? error.message : "ورود انجام نشد.");
@@ -9499,6 +9986,7 @@ function App() {
         brand,
         rawText: text,
         category: "news",
+        saveToSubject: true,
         source: {
           kind: "news_seeker",
           itemId: item.id,
@@ -9513,7 +10001,7 @@ function App() {
           tags: item.tags,
         },
       });
-      if (!result?.project) throw new Error("خبر در آرشیو ذخیره نشد.");
+      if (!result?.project) throw new Error("خبر در سوژه خبری ذخیره نشد.");
       setActiveContentProject(result.project);
       setContentProjects((items) => [
         result.project,
@@ -9521,22 +10009,47 @@ function App() {
           (project) => project.contentProjectId !== result.project.contentProjectId,
         ),
       ]);
-      setLibraryTab("archive");
-      setActiveTab("library");
+      setNewsroomRefreshSignal((n) => n + 1);
+      void refreshNewsroomUnread();
+      navigateToTab("subjects");
     } catch (error) {
       setNewsError(
-        error instanceof Error ? error.message : "ذخیرهٔ خبر در آرشیو ناموفق بود.",
+        error instanceof Error ? error.message : "ذخیرهٔ خبر در سوژه خبری ناموفق بود.",
       );
     }
   }
 
   useEffect(() => {
+    if (!isAdmin && ["users", "ai-settings", "settings"].includes(activeTab)) {
+      setActiveTab("dashboard");
+      return;
+    }
+    if (!isAdmin && activeTab === "engagement" && engagementView === "settings") {
+      setEngagementView("inbox");
+    }
+    const authenticated = ["owner", "active"].includes(accessState);
+    if (!authenticated) return;
+    void refreshNewsroomUnread();
+    if (!currentProfile) void refreshMyProfile();
+    if (activeTab === "dashboard") {
+      void refreshContentProjects();
+      void refreshNewsSnapshots();
+      void refreshProjects();
+      void refreshEngagement();
+      if (isAdmin) void refreshAccess("list");
+    }
+    if (activeTab === "subjects") {
+      void refreshAccess("list");
+    }
     if (activeTab === "library" || activeTab === "subjects") {
       void refreshProjects();
       void refreshContentProjects();
       void refreshVideoLibrary();
     }
-    if (activeTab === "settings" && accessState === "owner") {
+    if (activeTab === "users" && isAdmin) {
+      void refreshAccess("list");
+    }
+    if ((activeTab === "ai-settings" || activeTab === "settings") && isAdmin) {
       void refreshPrompts();
       void refreshImageModelSettings();
       void refreshTextModelSettings();
@@ -9545,11 +10058,28 @@ function App() {
     }
     if (activeTab === "engagement") {
       void refreshEngagement();
-      if (accessState === "owner") void refreshEngagementKnowledge();
+      if (isAdmin) void refreshEngagementKnowledge();
     }
     if (activeTab === "editorial") void refreshTranscriptionModelSettings();
     if (activeTab === "news") void refreshNewsSnapshots();
-  }, [activeTab, accessState]);
+  }, [activeTab, accessState, isAdmin, engagementView]);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [drawerOpen]);
+
+  useEffect(() => {
+    if (!["owner", "active"].includes(accessState) || activeTab === "subjects") return undefined;
+    const timer = window.setInterval(() => {
+      void refreshNewsroomUnread();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [accessState, activeTab]);
 
   // A filter is evaluated by the API over the durable archive, not only over
   // the currently rendered page. Clear the old scope before reading its first
@@ -11040,55 +11570,535 @@ function App() {
       className={`app theme-${studioTheme}`}
       style={{ "--brand": brands[brand].color } as CSSProperties}
     >
-      <header>
-        <img
-          className="brand-logo"
-          src={brandHeaders[brand]}
-          alt={`سربرگ ${brands[brand].label}`}
-        />
-        <div className="studio-title-actions">
-          <h1>استودیو کلام تازه</h1>
-          <div>
-            {!telegram?.initData && (
-              <button aria-label="خروج از حساب وب" className="web-logout" onClick={() => void signOutWeb()} title="خروج از حساب وب" type="button">↪</button>
-            )}
-            <button aria-label="سوژه خبری" className={`saved-archive-icon ${activeTab === "subjects" ? "active" : ""}`} onClick={() => setActiveTab(activeTab === "subjects" ? "create" : "subjects")} title="سوژه خبری" type="button"><BookmarkIcon /></button>
-            <button aria-label="تغییر حالت نمایش" className="theme-toggle" onClick={() => setStudioTheme((current) => current === "dark" ? "light" : "dark")} title={studioTheme === "dark" ? "حالت روشن" : "حالت شب"} type="button">{studioTheme === "dark" ? "☀" : "☾"}</button>
-            {["owner", "active"].includes(accessState) && <button aria-label="تنظیمات" className={`settings-gear ${activeTab === "settings" ? "active" : ""}`} onClick={() => setActiveTab(activeTab === "settings" ? "create" : "settings")} title={accessState === "owner" ? "تنظیمات" : "فهرست کاربران"} type="button">⚙</button>}
+      <header className="app-topbar">
+        <div className="topbar-start">
+          <button
+            aria-label="باز کردن منوی ناوبری"
+            aria-expanded={drawerOpen}
+            className="topbar-icon-btn topbar-menu-btn"
+            onClick={() => setDrawerOpen(true)}
+            title="منو"
+            type="button"
+          >
+            <IconMenu />
+          </button>
+          {activeTab !== "dashboard" && (
+            <button
+              aria-label="بازگشت به داشبورد"
+              className="topbar-icon-btn topbar-back-btn"
+              onClick={() => navigateToTab("dashboard")}
+              title="بازگشت به داشبورد"
+              type="button"
+            >
+              <IconArrowRight />
+            </button>
+          )}
+          <div className="topbar-identity">
+            <img
+              className="brand-logo topbar-logo"
+              src={brandHeaders[brand]}
+              alt={`سربرگ ${brands[brand].label}`}
+            />
+            <div className="topbar-titles">
+              <h1>
+                {(
+                  {
+                    dashboard: "داشبورد استودیو",
+                    subjects: "گروه سوژه خبری",
+                    editorial: "ویرایش متن خبر",
+                    create: "ساخت تصویر",
+                    video: "ویدیوساز",
+                    voice: "تولید صدا",
+                    engagement: "مدیریت اینستاگرام",
+                    news: "جستجوگر خبر",
+                    publish: "انتشار سریع",
+                    club: "باشگاه مخاطبان",
+                    library: "کتابخانه",
+                    users: "کاربران و دسترسی‌ها",
+                    "ai-settings": "تنظیمات AI",
+                    settings: "تنظیمات استودیو",
+                  } satisfies Record<AppTab, string>
+                )[activeTab]}
+              </h1>
+              <span className="topbar-subtitle">
+                {brands[brand].label}
+                {isOwner ? " · مدیر اصلی" : isAdmin ? " · ادمین" : ""}
+              </span>
+            </div>
           </div>
         </div>
-        <div className="header-action-stack">
+        <div className="topbar-end">
           <button
-            className={`engagement-header-link ${activeTab === "engagement" ? "active" : ""}`}
-            onClick={() =>
-              setActiveTab(activeTab === "engagement" ? "create" : "engagement")
-            }
+            aria-label="گروه سوژه خبری"
+            className={`topbar-icon-btn topbar-subject-btn ${activeTab === "subjects" ? "active" : ""}`}
+            onClick={() => navigateToTab("subjects")}
+            title="گروه سوژه خبری"
             type="button"
           >
-            {activeTab === "engagement"
-              ? "بازگشت به استودیو"
-              : "پنل اینستاگرام"}
+            <IconSubjects />
+            {subjectsUnreadCount > 0 && (
+              <span className="topbar-badge">
+                {toPersianDigits(String(subjectsUnreadCount > 99 ? "99+" : subjectsUnreadCount))}
+              </span>
+            )}
           </button>
           <button
-            className={`news-header-link ${activeTab === "news" ? "active" : ""}`}
-            onClick={() =>
-              setActiveTab(activeTab === "news" ? "create" : "news")
-            }
+            aria-label="تغییر حالت نمایش"
+            className="topbar-icon-btn"
+            onClick={() => setStudioTheme((current) => current === "dark" ? "light" : "dark")}
+            title={studioTheme === "dark" ? "حالت روشن" : "حالت شب"}
             type="button"
           >
-            {activeTab === "news" ? "بازگشت به استودیو" : "جستجوگر خبر"}
+            {studioTheme === "dark" ? <IconSun /> : <IconMoon />}
           </button>
-          <button
-            className={`club-header-link ${activeTab === "club" ? "active" : ""}`}
-            onClick={() =>
-              setActiveTab(activeTab === "club" ? "create" : "club")
-            }
-            type="button"
-          >
-            {activeTab === "club" ? "بازگشت به استودیو" : "باشگاه مخاطبان"}
-          </button>
+          {!telegram?.initData && (
+            <button
+              aria-label="خروج از حساب وب"
+              className="topbar-icon-btn"
+              onClick={() => void signOutWeb()}
+              title="خروج از حساب وب"
+              type="button"
+            >
+              <IconLogout />
+            </button>
+          )}
         </div>
       </header>
+
+      {drawerOpen && (
+        <div className="app-drawer-overlay" onClick={() => setDrawerOpen(false)}>
+          <aside
+            aria-label="منوی اصلی استودیو"
+            aria-modal="true"
+            className="app-drawer"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+          >
+            <div className="drawer-header">
+              <div className="drawer-brand-row">
+                <UserAvatar
+                  avatarUrl={currentProfile?.avatarUrl}
+                  name={currentProfile?.displayName || "استودیو کلام تازه"}
+                  size={44}
+                />
+                <div className="drawer-profile-meta">
+                  <strong>{currentProfile?.displayName || "استودیو کلام تازه"}</strong>
+                  <small>{isOwner ? "مدیر اصلی" : isAdmin ? "ادمین استودیو" : "عضو تحریریه"}</small>
+                </div>
+              </div>
+              <div className="drawer-header-actions">
+                <button
+                  className="drawer-profile-btn"
+                  onClick={() => {
+                    setProfileDisplayDraft(currentProfile?.displayName || "");
+                    setProfileAvatarFile(null);
+                    setProfileError("");
+                    setProfileModalOpen(true);
+                  }}
+                  type="button"
+                >
+                  نام و آواتار
+                </button>
+                <button
+                  aria-label="بستن منو"
+                  className="topbar-icon-btn"
+                  onClick={() => setDrawerOpen(false)}
+                  type="button"
+                >
+                  <IconClose />
+                </button>
+              </div>
+            </div>
+
+            <div className="drawer-brands" aria-label="انتخاب رسانه">
+              {(Object.entries(brands) as [Brand, (typeof brands)[Brand]][]).map(([id, item]) => (
+                <button
+                  className={`drawer-brand-chip ${brand === id ? "active" : ""}`}
+                  key={id}
+                  onClick={() => setBrand(id)}
+                  type="button"
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
+            <nav className="drawer-nav">
+              <div className="drawer-group">
+                <button
+                  className={`drawer-item ${activeTab === "dashboard" ? "active" : ""}`}
+                  onClick={() => navigateToTab("dashboard")}
+                  type="button"
+                >
+                  <span className="drawer-item-main"><IconHome /><span>داشبورد</span></span>
+                </button>
+                <button
+                  className={`drawer-item ${activeTab === "subjects" ? "active" : ""}`}
+                  onClick={() => navigateToTab("subjects")}
+                  type="button"
+                >
+                  <span className="drawer-item-main"><IconSubjects /><span>گروه سوژه خبری</span></span>
+                  {subjectsUnreadCount > 0 && (
+                    <span className="nav-count-badge">{toPersianDigits(String(subjectsUnreadCount))}</span>
+                  )}
+                </button>
+              </div>
+
+              <div className="drawer-group">
+                <span className="drawer-group-title">هوش مصنوعی کلام تازه</span>
+                <button className={`drawer-item ${activeTab === "editorial" ? "active" : ""}`} onClick={() => navigateToTab("editorial")} type="button">
+                  <span className="drawer-item-main"><IconEdit /><span>ویرایش متن خبر</span></span>
+                </button>
+                <button className={`drawer-item ${activeTab === "create" ? "active" : ""}`} onClick={() => navigateToTab("create")} type="button">
+                  <span className="drawer-item-main"><IconImage /><span>ساخت تصویر</span></span>
+                </button>
+                <button className={`drawer-item ${activeTab === "video" ? "active" : ""}`} onClick={() => navigateToTab("video")} type="button">
+                  <span className="drawer-item-main"><IconVideo /><span>ویدیوساز</span></span>
+                </button>
+                <button className={`drawer-item ${activeTab === "voice" ? "active" : ""}`} onClick={() => navigateToTab("voice")} type="button">
+                  <span className="drawer-item-main"><IconMic /><span>تولید صدا</span></span>
+                </button>
+                <button className="drawer-item disabled" disabled type="button">
+                  <span className="drawer-item-main"><IconScissors /><span>تدوین</span></span>
+                  <span className="soon-pill">به‌زودی</span>
+                </button>
+                {isAdmin && (
+                  <button className={`drawer-item ${activeTab === "ai-settings" ? "active" : ""}`} onClick={() => navigateToTab("ai-settings")} type="button">
+                    <span className="drawer-item-main"><IconSliders /><span>تنظیمات AI</span></span>
+                  </button>
+                )}
+              </div>
+
+              <div className="drawer-group">
+                <span className="drawer-group-title">مدیریت اینستاگرام</span>
+                <button className={`drawer-item ${activeTab === "engagement" && engagementView === "inbox" ? "active" : ""}`} onClick={() => navigateToTab("engagement", { engagement: "inbox" })} type="button">
+                  <span className="drawer-item-main"><IconInbox /><span>صندوق ورودی</span></span>
+                  {engagementDmNewCount > 0 && <span className="nav-count-badge">{toPersianDigits(String(engagementDmNewCount))}</span>}
+                </button>
+                <button className={`drawer-item ${activeTab === "engagement" && engagementView === "comments" ? "active" : ""}`} onClick={() => navigateToTab("engagement", { engagement: "comments" })} type="button">
+                  <span className="drawer-item-main"><IconComment /><span>کامنت‌ها</span></span>
+                  {engagementCommentNewCount > 0 && <span className="nav-count-badge">{toPersianDigits(String(engagementCommentNewCount))}</span>}
+                </button>
+                <button className={`drawer-item ${activeTab === "engagement" && engagementView === "rules" ? "active" : ""}`} onClick={() => navigateToTab("engagement", { engagement: "rules" })} type="button">
+                  <span className="drawer-item-main"><IconBolt /><span>قوانین پاسخ‌گویی</span></span>
+                </button>
+                {isAdmin && (
+                  <button className={`drawer-item ${activeTab === "engagement" && engagementView === "settings" ? "active" : ""}`} onClick={() => navigateToTab("engagement", { engagement: "settings" })} type="button">
+                    <span className="drawer-item-main"><IconSliders /><span>تنظیمات و ویترین</span></span>
+                  </button>
+                )}
+              </div>
+
+              <div className="drawer-group">
+                <span className="drawer-group-title">جستجوگر خبر</span>
+                <button className={`drawer-item ${activeTab === "news" && requestedNewsView === "suggestions" ? "active" : ""}`} onClick={() => navigateToTab("news", { news: "suggestions" })} type="button">
+                  <span className="drawer-item-main"><IconRadar /><span>پیشنهادهای خبر</span></span>
+                </button>
+                <button className={`drawer-item ${activeTab === "news" && requestedNewsView === "all" ? "active" : ""}`} onClick={() => navigateToTab("news", { news: "all" })} type="button">
+                  <span className="drawer-item-main"><IconNewspaper /><span>همهٔ خبرها</span></span>
+                </button>
+                <button className={`drawer-item ${activeTab === "news" && requestedNewsView === "queue" ? "active" : ""}`} onClick={() => navigateToTab("news", { news: "queue" })} type="button">
+                  <span className="drawer-item-main"><IconQueue /><span>صف انتشار</span></span>
+                </button>
+                <button className={`drawer-item ${activeTab === "news" && requestedNewsView === "sources" ? "active" : ""}`} onClick={() => navigateToTab("news", { news: "sources" })} type="button">
+                  <span className="drawer-item-main"><IconLibrary /><span>منابع و آرشیو</span></span>
+                </button>
+              </div>
+
+              <div className="drawer-group">
+                <span className="drawer-group-title">انتشار و باشگاه مخاطبان</span>
+                <button className={`drawer-item ${activeTab === "publish" ? "active" : ""}`} onClick={() => navigateToTab("publish")} type="button">
+                  <span className="drawer-item-main"><IconSend /><span>انتشار سریع</span></span>
+                </button>
+                <button className={`drawer-item ${activeTab === "club" && requestedClubView === "inbox" ? "active" : ""}`} onClick={() => navigateToTab("club", { club: "inbox" })} type="button">
+                  <span className="drawer-item-main"><IconClub /><span>گفتگوهای باشگاه</span></span>
+                </button>
+                <button className={`drawer-item ${activeTab === "club" && requestedClubView === "content" ? "active" : ""}`} onClick={() => navigateToTab("club", { club: "content" })} type="button">
+                  <span className="drawer-item-main"><IconNewspaper /><span>محتوای ارسالی</span></span>
+                </button>
+                <button className={`drawer-item ${activeTab === "club" && requestedClubView === "rewards" ? "active" : ""}`} onClick={() => navigateToTab("club", { club: "rewards" })} type="button">
+                  <span className="drawer-item-main"><IconAward /><span>جوایز و قوانین</span></span>
+                </button>
+              </div>
+
+              <div className="drawer-group">
+                <span className="drawer-group-title">بایگانی و مدیریت</span>
+                <button className={`drawer-item ${activeTab === "library" ? "active" : ""}`} onClick={() => navigateToTab("library")} type="button">
+                  <span className="drawer-item-main"><IconLibrary /><span>کتابخانه</span></span>
+                </button>
+                {isAdmin && (
+                  <>
+                    <button className={`drawer-item ${activeTab === "users" ? "active" : ""}`} onClick={() => navigateToTab("users")} type="button">
+                      <span className="drawer-item-main"><IconUsers /><span>کاربران و دسترسی‌ها</span></span>
+                    </button>
+                    <button className={`drawer-item ${activeTab === "settings" ? "active" : ""}`} onClick={() => navigateToTab("settings")} type="button">
+                      <span className="drawer-item-main"><IconSettings /><span>تنظیمات استودیو</span></span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </nav>
+          </aside>
+        </div>
+      )}
+
+      {activeTab === "dashboard" && (
+        <section className="studio-dashboard" aria-label="داشبورد امکانات استودیو">
+          <div className="dashboard-brand-strip">
+            <span className="dashboard-brand-label">رسانهٔ فعال:</span>
+            <div className="dashboard-brand-pills">
+              {(Object.entries(brands) as [Brand, (typeof brands)[Brand]][]).map(([id, item]) => (
+                <button
+                  className={brand === id ? "active" : ""}
+                  key={id}
+                  onClick={() => setBrand(id)}
+                  type="button"
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <button
+            className="dashboard-subject-hero"
+            onClick={() => navigateToTab("subjects")}
+            type="button"
+          >
+            <div className="subject-hero-icon">
+              <IconSubjects />
+            </div>
+            <div className="subject-hero-body">
+              <div className="subject-hero-top">
+                <h2>گروه سوژه خبری</h2>
+                <span className={`hero-unread-pill ${subjectsUnreadCount > 0 ? "has-unread" : ""}`}>
+                  {subjectsUnreadCount > 0
+                    ? `${toPersianDigits(String(subjectsUnreadCount))} خوانده‌نشده`
+                    : "همه خوانده‌شده"}
+                </span>
+              </div>
+              <p>اتاق خبر، دریافت سوژه از کانال‌ها، یادداشت همکاران و انتقال مستقیم به تولید</p>
+            </div>
+            <span className="subject-hero-arrow"><IconArrowRight /></span>
+          </button>
+
+          <section className="dashboard-section">
+            <div className="dashboard-section-header">
+              <div>
+                <h3>هوش مصنوعی کلام تازه</h3>
+                <p>تولید و ویرایش محتوای متنی، تصویری، صوتی و ویدیویی</p>
+              </div>
+              <button
+                aria-label="تاریخچه و کتابخانهٔ AI"
+                className="section-history-btn"
+                onClick={() => navigateToTab("library", { library: "images" })}
+                title="کتابخانه و تاریخچه"
+                type="button"
+              >
+                <IconHistory />
+                <span>تاریخچه</span>
+              </button>
+            </div>
+            <div className="dashboard-grid">
+              <button className="dash-card" onClick={() => navigateToTab("editorial")} type="button">
+                <span className="dash-card-icon tone-teal"><IconEdit /></span>
+                <strong>ویرایش متن خبر</strong>
+                <small>بازنویسی، تیتر، لید و تبدیل ویس</small>
+              </button>
+              <button className="dash-card" onClick={() => navigateToTab("create")} type="button">
+                <span className="dash-card-icon tone-brand"><IconImage /></span>
+                <strong>ساخت تصویر</strong>
+                <small>قالب‌های استوری، پست و کاور خبری</small>
+              </button>
+              <button className="dash-card" onClick={() => navigateToTab("video")} type="button">
+                <span className="dash-card-icon tone-indigo"><IconVideo /></span>
+                <strong>ویدیوساز</strong>
+                <small>تولید سکانس با مجری و لوکیشن</small>
+              </button>
+              <button className="dash-card" onClick={() => navigateToTab("voice")} type="button">
+                <span className="dash-card-icon tone-amber"><IconMic /></span>
+                <strong>تولید صدا</strong>
+                <small>خوانش فارسی طبیعی با شخصیت صوتی</small>
+              </button>
+              <button className="dash-card disabled" disabled type="button">
+                <span className="dash-card-top">
+                  <span className="dash-card-icon tone-muted"><IconScissors /></span>
+                  <span className="soon-pill">به‌زودی</span>
+                </span>
+                <strong>تدوین</strong>
+                <small>مونتاژ خودکار و زیرنویس ویدیو</small>
+              </button>
+              {isAdmin && (
+                <button className="dash-card" onClick={() => navigateToTab("ai-settings")} type="button">
+                  <span className="dash-card-icon tone-slate"><IconSliders /></span>
+                  <strong>تنظیمات AI</strong>
+                  <small>مدل‌ها، پرامپت‌ها{isOwner ? " و کلیدهای سرویس" : ""}</small>
+                </button>
+              )}
+            </div>
+          </section>
+
+          <section className="dashboard-section">
+            <div className="dashboard-section-header">
+              <div>
+                <h3>مدیریت اینستاگرام</h3>
+                <p>پاسخگویی هوشمند به دایرکت، کامنت‌ها و قوانین تعامل</p>
+              </div>
+            </div>
+            <div className="dashboard-grid">
+              <button className="dash-card" onClick={() => navigateToTab("engagement", { engagement: "inbox" })} type="button">
+                <span className="dash-card-top">
+                  <span className="dash-card-icon tone-rose"><IconInbox /></span>
+                  {engagementDmNewCount > 0 && <span className="card-badge">{toPersianDigits(String(engagementDmNewCount))} جدید</span>}
+                </span>
+                <strong>صندوق ورودی</strong>
+                <small>گفتگوهای دایرکت و پاسخ‌های هوشمند</small>
+              </button>
+              <button className="dash-card" onClick={() => navigateToTab("engagement", { engagement: "comments" })} type="button">
+                <span className="dash-card-top">
+                  <span className="dash-card-icon tone-orange"><IconComment /></span>
+                  {engagementCommentNewCount > 0 && <span className="card-badge">{toPersianDigits(String(engagementCommentNewCount))} جدید</span>}
+                </span>
+                <strong>کامنت‌ها</strong>
+                <small>مدیریت نظرات پست‌ها و پاسخ جمعی</small>
+              </button>
+              <button className="dash-card" onClick={() => navigateToTab("engagement", { engagement: "rules" })} type="button">
+                <span className="dash-card-top">
+                  <span className="dash-card-icon tone-purple"><IconBolt /></span>
+                  {engagementRules.length > 0 && <span className="card-badge subtle">{toPersianDigits(String(engagementRules.length))} قانون</span>}
+                </span>
+                <strong>قوانین پاسخ‌گویی</strong>
+                <small>سناریوهای خودکار دایرکت، کامنت و فالو</small>
+              </button>
+              {isAdmin && (
+                <button className="dash-card" onClick={() => navigateToTab("engagement", { engagement: "settings" })} type="button">
+                  <span className="dash-card-icon tone-slate"><IconSliders /></span>
+                  <strong>تنظیمات و ویترین</strong>
+                  <small>پایگاه دانش، پرسونا، کارت‌های ویترین</small>
+                </button>
+              )}
+            </div>
+          </section>
+
+          <section className="dashboard-section">
+            <div className="dashboard-section-header">
+              <div>
+                <h3>جستجوگر خبر</h3>
+                <p>رصد هوشمند منابع، امتیازدهی و آماده‌سازی صف انتشار</p>
+              </div>
+            </div>
+            <div className="dashboard-grid">
+              <button className="dash-card" onClick={() => navigateToTab("news", { news: "suggestions" })} type="button">
+                <span className="dash-card-top">
+                  <span className="dash-card-icon tone-emerald"><IconRadar /></span>
+                  {newsItems.length > 0 && <span className="card-badge subtle">{toPersianDigits(String(newsItems.length))}</span>}
+                </span>
+                <strong>پیشنهادهای برتر</strong>
+                <small>سوژه‌های برگزیده و تحلیل‌شدهٔ این ساعت</small>
+              </button>
+              <button className="dash-card" onClick={() => navigateToTab("news", { news: "all" })} type="button">
+                <span className="dash-card-icon tone-teal"><IconNewspaper /></span>
+                <strong>همهٔ خبرها</strong>
+                <small>جستجو و مرور کامل فید منابع خبری</small>
+              </button>
+              <button className="dash-card" onClick={() => navigateToTab("news", { news: "queue" })} type="button">
+                <span className="dash-card-top">
+                  <span className="dash-card-icon tone-indigo"><IconQueue /></span>
+                  {newsQueue.length > 0 && <span className="card-badge subtle">{toPersianDigits(String(newsQueue.length))}</span>}
+                </span>
+                <strong>صف انتشار</strong>
+                <small>خبرهای انتخاب‌شده برای تحریریه</small>
+              </button>
+              <button className="dash-card" onClick={() => navigateToTab("news", { news: "sources" })} type="button">
+                <span className="dash-card-icon tone-slate"><IconHistory /></span>
+                <strong>منابع و سلامت</strong>
+                <small>پایش وضعیت فیدها و آرشیو اسنپ‌شات</small>
+              </button>
+            </div>
+          </section>
+
+          <section className="dashboard-section">
+            <div className="dashboard-section-header">
+              <div>
+                <h3>انتشار و باشگاه مخاطبان</h3>
+                <p>ارسال سریع محتوا و ارتباط مستقیم با شهروندخبرنگاران</p>
+              </div>
+              <button
+                aria-label="تاریخچهٔ انتشار"
+                className="section-history-btn"
+                onClick={() => navigateToTab("library", { library: "publications" })}
+                title="تاریخچهٔ انتشار"
+                type="button"
+              >
+                <IconHistory />
+                <span>سابقهٔ انتشار</span>
+              </button>
+            </div>
+            <div className="dashboard-grid">
+              <button className="dash-card" onClick={() => navigateToTab("publish")} type="button">
+                <span className="dash-card-icon tone-brand"><IconSend /></span>
+                <strong>انتشار سریع</strong>
+                <small>ارسال هم‌زمان به پیام‌رسان‌ها و سایت</small>
+              </button>
+              <button className="dash-card" onClick={() => navigateToTab("club", { club: "inbox" })} type="button">
+                <span className="dash-card-icon tone-teal"><IconClub /></span>
+                <strong>گفتگوهای باشگاه</strong>
+                <small>پاسخ به پیام‌های کاربران و گزارش‌ها</small>
+              </button>
+              <button className="dash-card" onClick={() => navigateToTab("club", { club: "content" })} type="button">
+                <span className="dash-card-icon tone-orange"><IconImage /></span>
+                <strong>محتوای ارسالی</strong>
+                <small>بررسی تصاویر و نیازمندی‌های شهروندی</small>
+              </button>
+              <button className="dash-card" onClick={() => navigateToTab("club", { club: "rewards" })} type="button">
+                <span className="dash-card-icon tone-amber"><IconAward /></span>
+                <strong>جوایز، درخواست‌ها و قوانین</strong>
+                <small>مدیریت امتیازها و جایزه‌های باشگاه</small>
+              </button>
+            </div>
+          </section>
+
+          <section className="dashboard-section">
+            <div className="dashboard-section-header">
+              <div>
+                <h3>کتابخانه، کاربران و تنظیمات</h3>
+                <p>آرشیو فایل‌ها{isAdmin ? "، مدیریت همکاران و پیکربندی استودیو" : " و پروژه‌های ذخیره‌شده"}</p>
+              </div>
+            </div>
+            <div className="dashboard-grid">
+              <button className="dash-card" onClick={() => navigateToTab("library", { library: "images" })} type="button">
+                <span className="dash-card-top">
+                  <span className="dash-card-icon tone-indigo"><IconLibrary /></span>
+                  {projects.length > 0 && <span className="card-badge subtle">{toPersianDigits(String(projects.length))}</span>}
+                </span>
+                <strong>کتابخانه و تاریخچه</strong>
+                <small>تصاویر، ویدیوها، متون و سوابق انتشار</small>
+              </button>
+              {isAdmin && (
+                <button className="dash-card" onClick={() => navigateToTab("users")} type="button">
+                  <span className="dash-card-top">
+                    <span className="dash-card-icon tone-emerald"><IconUsers /></span>
+                    {accessView.users.some((u) => u.status === "pending") && (
+                      <span className="card-badge">
+                        {toPersianDigits(String(accessView.users.filter((u) => u.status === "pending").length))} در انتظار
+                      </span>
+                    )}
+                  </span>
+                  <strong>کاربران و دسترسی‌ها</strong>
+                  <small>تأیید اعضا، شماره کاری{isOwner ? " و سطح ادمین" : ""}</small>
+                </button>
+              )}
+              {isAdmin && (
+                <button className="dash-card" onClick={() => navigateToTab("settings")} type="button">
+                  <span className="dash-card-icon tone-slate"><IconSettings /></span>
+                  <strong>تنظیمات استودیو</strong>
+                  <small>تصاویر مرجع ویدیو و اعلان‌های مرورگر</small>
+                </button>
+              )}
+            </div>
+          </section>
+        </section>
+      )}
 
       {formCollapsed && activeTab === "create" && (
         <section className="collapsed-form-card">
@@ -14498,36 +15508,109 @@ function App() {
         )}
       </section>
 
-      <section className={`card content-archive subject-workspace ${activeTab === "subjects" ? "" : "tab-hidden"}`}>
-        <div className="section-heading"><div><h2>سوژه خبری</h2><p className="hint">فضای مشترک تحریریه برای خبر، پیام مردمی، کامنت، دایرکت و خروجی‌های AI.</p></div><button className="primary" onClick={() => setManualSubjectOpen((value) => !value)} type="button">＋ افزودن دستی</button></div>
-        {subjectError && <p className="error">{subjectError}</p>}
-        {subjectNotice && <p className="hint">{subjectNotice}</p>}
-        {manualSubjectOpen && <section className="archive-note-form">
-          <label>تیتر سوژه<input value={manualSubjectTitle} onChange={(event) => setManualSubjectTitle(event.target.value)} placeholder="تیتر یا عنوان سوژه" /></label>
-          <label>متن کامل خبر<textarea rows={5} value={manualSubjectText} onChange={(event) => setManualSubjectText(event.target.value)} placeholder="متن کامل خبر یا اطلاعات اولیه" /></label>
-          <label>توضیحات اولیه (به‌عنوان اولین یادداشت)<textarea rows={3} value={manualSubjectNote} onChange={(event) => setManualSubjectNote(event.target.value)} placeholder="نکتهٔ سردبیر یا شرح پیگیری" /></label>
-          <label>فایل‌های مرتبط<input type="file" multiple onChange={(event) => { const files = Array.from(event.target.files ?? []); setManualSubjectFiles(files); setManualSubjectUploadQueue(files.map((file) => ({ id: `${file.name}-${file.lastModified}`, file, loaded: 0, total: file.size, status: "preparing" }))); }} /><small>{toPersianDigits(String(manualSubjectFiles.length))} فایل انتخاب شده</small></label><UploadQueueRows items={manualSubjectUploadQueue} />
-          <button className="primary" disabled={manualSubjectBusy || (!manualSubjectTitle.trim() && !manualSubjectText.trim())} onClick={() => void createManualSubject()} type="button">{manualSubjectBusy ? "در حال ثبت و بارگذاری…" : "ثبت سوژه"}</button>
-        </section>}
-        <div className="archive-filters"><label>نوع محتوا<select value={archiveCategory} onChange={(event) => setArchiveCategory(event.target.value as typeof archiveCategory)}><option value="all">همه</option><option value="news">خبر</option><option value="citizen">مردمی</option><option value="misc">متفرقه</option></select></label><label>وضعیت<select value={archiveState} onChange={(event) => setArchiveState(event.target.value as typeof archiveState)}><option value="all">همه</option><option value="draft">پیش‌نویس</option><option value="preparing">در حال آماده‌سازی</option><option value="ready">آمادهٔ انتشار</option><option value="published">منتشرشده</option><option value="cancelled">لغوشده</option></select></label></div>
-        <div className="project-list">{archivedContentProjects.length === 0 ? <p className="hint">هنوز سوژه‌ای با این فیلتر ثبت نشده است.</p> : archivedContentProjects.map((project) => {
-          const open = subjectOpenId === project.contentProjectId;
-          const detail = open && activeContentProject?.contentProjectId === project.contentProjectId ? activeContentProject : project;
-          const isAiSubject = ["ai_editor", "editorial"].includes(String(project.source?.kind || ""));
-          const sourceData = (detail.source ?? {}) as Record<string, unknown>;
-          const archivedMessages = Array.isArray(sourceData.engagementItems) ? sourceData.engagementItems as Array<Record<string, unknown>> : [];
-          const archivedClubItems = Array.isArray(sourceData.clubItems) ? sourceData.clubItems as Array<Record<string, unknown>> : [];
-          return <article className="project-card archive-project-card" key={project.contentProjectId}><b>{project.title || project.article?.title || "بدون تیتر"}</b><small>{project.createdBy?.name || accessView.users.find((person) => person.chatId === project.ownerId)?.username || project.ownerId} · {formatEngagementTime(Math.floor(new Date(project.createdAt).getTime() / 1000))} · {subjectSourceLabel(project.source)} · {toPersianDigits(String(project.mediaCount))} مدیا</small><div className="archive-actions"><select value={project.state} onChange={(event) => void updateContentProject(telegram?.initData, project.contentProjectId, { state: event.target.value as ContentProject["state"] }).then((result) => result?.project && setContentProjects((items) => items.map((item) => item.contentProjectId === project.contentProjectId ? result.project : item)))}><option value="draft">پیش‌نویس</option><option value="preparing">در حال آماده‌سازی</option><option value="ready">آمادهٔ انتشار</option><option value="published">منتشرشده</option><option value="cancelled">لغوشده</option></select><button onClick={() => void toggleSubjectProject(project.contentProjectId)} type="button">{open ? "بستن" : "نمایش"}</button><button aria-label="حذف سوژه" onClick={() => void deleteSubjectProject(project)} title="حذف سوژه" type="button">🗑</button></div>
-          {open && <div className="subject-detail">
-            {isAiSubject ? <><h3>متن اولیه</h3><p style={{ whiteSpace: "pre-wrap" }}>{detail.rawText || "متن اولیه ثبت نشده است."}</p><h3>متن نهایی</h3><p style={{ whiteSpace: "pre-wrap" }}>{detail.article?.body || detail.article?.lead || detail.article?.title || "هنوز خروجی نهایی ندارد."}</p></> : <><h3>محتوا</h3><p style={{ whiteSpace: "pre-wrap" }}>{detail.rawText || detail.article?.body || detail.article?.lead || "متنی ثبت نشده است."}</p></>}
-            {(archivedMessages.length > 0 || archivedClubItems.length > 0) && <section className="archived-source-items"><h3>همهٔ پیام‌های ذخیره‌شده</h3>{[...archivedMessages, ...archivedClubItems].map((item, index) => <article key={String(item.eventId || `${index}`)}><b>{String(item.senderUsername || item.senderName || (item.direction === "outgoing" ? "پاسخ ما" : "پیام مخاطب"))}</b><p style={{ whiteSpace: "pre-wrap" }}>{String(item.text || "رسانهٔ پیوست‌شده")}</p>{Array.isArray(item.attachments) && <small>{toPersianDigits(String(item.attachments.length))} پیوست</small>}</article>)}</section>}
-            <div className="subject-media">{(detail.media ?? []).map((media) => media.kind === "image" ? <img className="engagement-message-media" key={media.mediaId} src={subjectMediaUrls[media.mediaId]} alt={media.filename} /> : <span key={media.mediaId}>{media.filename}</span>)}</div>
-            <h3>یادداشت‌ها</h3>{(detail.notes ?? []).map((note) => <div className="archive-note" key={note.id || `${note.at}-${note.by}`}><b>{note.author}</b>{note.parentNoteId && <small> پاسخ به یادداشت</small>}<p style={{ whiteSpace: "pre-wrap" }}>{note.text}</p><button aria-label="پاسخ به یادداشت" onClick={() => { setSubjectReplyTo(note.id); setSubjectNote(`@${accessView.users.find((person) => person.chatId === note.by)?.username || note.by} `); }} type="button">↩</button></div>)}
-            <div className="archive-note-form"><textarea rows={4} value={subjectNote} onChange={(event) => setSubjectNote(event.target.value)} placeholder={subjectReplyTo ? "پاسخ به یادداشت…" : "یادداشت جدید؛ برای منشن @نام‌کاربری را وارد کنید"}/><datalist id="subject-mentions">{accessView.users.filter((person) => ["active", "owner"].includes(person.status)).map((person) => <option key={person.chatId} value={`@${person.username || person.chatId}`}>{person.username || person.chatId}</option>)}</datalist><button disabled={!subjectNote.trim()} onClick={() => void addSubjectNote(detail)} type="button">ثبت یادداشت</button></div>
-            {accessState === "owner" && <div className="archive-note-form"><button onClick={() => setSubjectSmsOpenId(subjectSmsOpenId === detail.contentProjectId ? "" : detail.contentProjectId)} type="button">📨 پیامک تیم</button>{subjectSmsOpenId === detail.contentProjectId && <><b>دریافت‌کننده‌ها</b>{accessView.users.filter((person) => person.status === "active" && person.workPhone).map((person) => <label key={person.chatId}><input type="checkbox" checked={subjectSmsRecipientIds.includes(person.chatId)} onChange={() => setSubjectSmsRecipientIds((current) => current.includes(person.chatId) ? current.filter((id) => id !== person.chatId) : [...current, person.chatId])}/>{person.username || person.chatId}</label>)}<textarea maxLength={320} rows={3} value={subjectSmsText} onChange={(event) => setSubjectSmsText(event.target.value)} placeholder="متن کوتاه اعلان تیم"/><button disabled={!subjectSmsText.trim() || !subjectSmsRecipientIds.length} onClick={() => void sendSubjectTeamSms(detail)} type="button">ارسال پیامک</button></>}</div>}
-          </div>}</article>;
-        })}</div>
-      </section>
+      {profileModalOpen && (
+        <div className="app-modal-backdrop" onClick={() => setProfileModalOpen(false)}>
+          <form className="card app-profile-modal" onClick={(e) => e.stopPropagation()} onSubmit={(e) => void saveMyProfile(e)}>
+            <div className="section-heading">
+              <div>
+                <h3>پروفایل من (نام و آواتار)</h3>
+                <p className="hint">این نام و تصویر کنار پیام‌ها و یادداشت‌های شما در گروه سوژه خبری نمایش داده می‌شود.</p>
+              </div>
+              <button aria-label="بستن" className="topbar-icon-btn" onClick={() => setProfileModalOpen(false)} type="button">
+                <IconClose />
+              </button>
+            </div>
+            <div className="profile-preview-row">
+              <UserAvatar
+                avatarUrl={profileAvatarPreviewUrl || currentProfile?.avatarUrl}
+                name={profileDisplayDraft || currentProfile?.displayName || "کاربر"}
+                size={60}
+              />
+              <div className="profile-preview-actions">
+                <label className="secondary profile-upload-btn">
+                  انتخاب تصویر آواتار
+                  <input
+                    accept="image/jpeg,image/png,image/webp"
+                    hidden
+                    onChange={(e) => setProfileAvatarFile(e.target.files?.[0] ?? null)}
+                    type="file"
+                  />
+                </label>
+                {currentProfile?.avatarUrl && (
+                  <button className="link-button" disabled={profileBusy} onClick={() => void removeMyAvatar()} type="button">
+                    حذف تصویر
+                  </button>
+                )}
+              </div>
+            </div>
+            <label>
+              نام نمایشی
+              <input
+                maxLength={80}
+                placeholder="مثلاً سارا محمدی"
+                required
+                value={profileDisplayDraft}
+                onChange={(e) => setProfileDisplayDraft(e.target.value)}
+              />
+            </label>
+            {profileError && <p className="error">{profileError}</p>}
+            <div className="choices">
+              <button className="primary" disabled={profileBusy || (!profileDisplayDraft.trim() && !profileAvatarFile)} type="submit">
+                {profileBusy ? "در حال ذخیره…" : "ذخیره تغییرات"}
+              </button>
+              <button className="secondary" onClick={() => setProfileModalOpen(false)} type="button">
+                انصراف
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <NewsroomMessenger
+        active={activeTab === "subjects"}
+        currentUserId={currentUserId || (isOwner ? "605598559" : "")}
+        isAdmin={isAdmin}
+        isOwner={isOwner}
+        onForwardMessage={forwardNewsroomMessage}
+        onUnreadChange={setSubjectsUnreadCount}
+        refreshSignal={newsroomRefreshSignal}
+        teamUsers={accessView.users}
+        telegramInitData={telegram?.initData}
+      />
+
+      {activeTab === "subjects" && (
+        <details className="card content-archive subject-workspace legacy-subjects-drawer">
+          <summary>بایگانی تفصیلی سوژه‌ها و پیامک تیم ({toPersianDigits(String(archivedContentProjects.length))})</summary>
+          <div className="section-heading"><div><h2>بایگانی پروژه‌های تحریریه</h2><p className="hint">نسخه‌گذاری تفصیلی و ارسال پیامک تیمی برای پروژه‌های ثبت‌شده.</p></div><button className="primary" onClick={() => setManualSubjectOpen((value) => !value)} type="button">＋ افزودن دستی</button></div>
+          {subjectError && <p className="error">{subjectError}</p>}
+          {subjectNotice && <p className="hint">{subjectNotice}</p>}
+          {manualSubjectOpen && <section className="archive-note-form">
+            <label>تیتر سوژه<input value={manualSubjectTitle} onChange={(event) => setManualSubjectTitle(event.target.value)} placeholder="تیتر یا عنوان سوژه" /></label>
+            <label>متن کامل خبر<textarea rows={5} value={manualSubjectText} onChange={(event) => setManualSubjectText(event.target.value)} placeholder="متن کامل خبر یا اطلاعات اولیه" /></label>
+            <label>توضیحات اولیه (به‌عنوان اولین یادداشت)<textarea rows={3} value={manualSubjectNote} onChange={(event) => setManualSubjectNote(event.target.value)} placeholder="نکتهٔ سردبیر یا شرح پیگیری" /></label>
+            <label>فایل‌های مرتبط<input type="file" multiple onChange={(event) => { const files = Array.from(event.target.files ?? []); setManualSubjectFiles(files); setManualSubjectUploadQueue(files.map((file) => ({ id: `${file.name}-${file.lastModified}`, file, loaded: 0, total: file.size, status: "preparing" }))); }} /><small>{toPersianDigits(String(manualSubjectFiles.length))} فایل انتخاب شده</small></label><UploadQueueRows items={manualSubjectUploadQueue} />
+            <button className="primary" disabled={manualSubjectBusy || (!manualSubjectTitle.trim() && !manualSubjectText.trim())} onClick={() => void createManualSubject()} type="button">{manualSubjectBusy ? "در حال ثبت و بارگذاری…" : "ثبت سوژه"}</button>
+          </section>}
+          <div className="archive-filters"><label>نوع محتوا<select value={archiveCategory} onChange={(event) => setArchiveCategory(event.target.value as typeof archiveCategory)}><option value="all">همه</option><option value="news">خبر</option><option value="citizen">مردمی</option><option value="misc">متفرقه</option></select></label><label>وضعیت<select value={archiveState} onChange={(event) => setArchiveState(event.target.value as typeof archiveState)}><option value="all">همه</option><option value="draft">پیش‌نویس</option><option value="preparing">در حال آماده‌سازی</option><option value="ready">آمادهٔ انتشار</option><option value="published">منتشرشده</option><option value="cancelled">لغوشده</option></select></label></div>
+          <div className="project-list">{archivedContentProjects.length === 0 ? <p className="hint">هنوز سوژه‌ای با این فیلتر ثبت نشده است.</p> : archivedContentProjects.map((project) => {
+            const open = subjectOpenId === project.contentProjectId;
+            const detail = open && activeContentProject?.contentProjectId === project.contentProjectId ? activeContentProject : project;
+            const isAiSubject = ["ai_editor", "editorial"].includes(String(project.source?.kind || ""));
+            const sourceData = (detail.source ?? {}) as Record<string, unknown>;
+            const archivedMessages = Array.isArray(sourceData.engagementItems) ? sourceData.engagementItems as Array<Record<string, unknown>> : [];
+            const archivedClubItems = Array.isArray(sourceData.clubItems) ? sourceData.clubItems as Array<Record<string, unknown>> : [];
+            return <article className="project-card archive-project-card" key={project.contentProjectId}><b>{project.title || project.article?.title || "بدون تیتر"}</b><small>{project.createdBy?.name || accessView.users.find((person) => person.chatId === project.ownerId)?.username || project.ownerId} · {formatEngagementTime(Math.floor(new Date(project.createdAt).getTime() / 1000))} · {subjectSourceLabel(project.source)} · {toPersianDigits(String(project.mediaCount))} مدیا</small><div className="archive-actions"><select value={project.state} onChange={(event) => void updateContentProject(telegram?.initData, project.contentProjectId, { state: event.target.value as ContentProject["state"] }).then((result) => result?.project && setContentProjects((items) => items.map((item) => item.contentProjectId === project.contentProjectId ? result.project : item)))}><option value="draft">پیش‌نویس</option><option value="preparing">در حال آماده‌سازی</option><option value="ready">آمادهٔ انتشار</option><option value="published">منتشرشده</option><option value="cancelled">لغوشده</option></select><button onClick={() => void toggleSubjectProject(project.contentProjectId)} type="button">{open ? "بستن" : "نمایش"}</button><button aria-label="حذف سوژه" onClick={() => void deleteSubjectProject(project)} title="حذف سوژه" type="button">🗑</button></div>
+            {open && <div className="subject-detail">
+              {isAiSubject ? <><h3>متن اولیه</h3><p style={{ whiteSpace: "pre-wrap" }}>{detail.rawText || "متن اولیه ثبت نشده است."}</p><h3>متن نهایی</h3><p style={{ whiteSpace: "pre-wrap" }}>{detail.article?.body || detail.article?.lead || detail.article?.title || "هنوز خروجی نهایی ندارد."}</p></> : <><h3>محتوا</h3><p style={{ whiteSpace: "pre-wrap" }}>{detail.rawText || detail.article?.body || detail.article?.lead || "متنی ثبت نشده است."}</p></>}
+              {(archivedMessages.length > 0 || archivedClubItems.length > 0) && <section className="archived-source-items"><h3>همهٔ پیام‌های ذخیره‌شده</h3>{[...archivedMessages, ...archivedClubItems].map((item, index) => <article key={String(item.eventId || `${index}`)}><b>{String(item.senderUsername || item.senderName || (item.direction === "outgoing" ? "پاسخ ما" : "پیام مخاطب"))}</b><p style={{ whiteSpace: "pre-wrap" }}>{String(item.text || "رسانهٔ پیوست‌شده")}</p>{Array.isArray(item.attachments) && <small>{toPersianDigits(String(item.attachments.length))} پیوست</small>}</article>)}</section>}
+              <div className="subject-media">{(detail.media ?? []).map((media) => media.kind === "image" ? <img className="engagement-message-media" key={media.mediaId} src={subjectMediaUrls[media.mediaId]} alt={media.filename} /> : <span key={media.mediaId}>{media.filename}</span>)}</div>
+              <h3>یادداشت‌ها</h3>{(detail.notes ?? []).map((note) => <div className="archive-note" key={note.id || `${note.at}-${note.by}`}><b>{note.author}</b>{note.parentNoteId && <small> پاسخ به یادداشت</small>}<p style={{ whiteSpace: "pre-wrap" }}>{note.text}</p><button aria-label="پاسخ به یادداشت" onClick={() => { setSubjectReplyTo(note.id); setSubjectNote(`@${accessView.users.find((person) => person.chatId === note.by)?.username || note.by} `); }} type="button">↩</button></div>)}
+              <div className="archive-note-form"><textarea rows={4} value={subjectNote} onChange={(event) => setSubjectNote(event.target.value)} placeholder={subjectReplyTo ? "پاسخ به یادداشت…" : "یادداشت جدید؛ برای منشن @نام‌کاربری را وارد کنید"}/><datalist id="subject-mentions">{accessView.users.filter((person) => ["active", "owner"].includes(person.status)).map((person) => <option key={person.chatId} value={`@${person.username || person.chatId}`}>{person.displayName || person.username || person.chatId}</option>)}</datalist><button disabled={!subjectNote.trim()} onClick={() => void addSubjectNote(detail)} type="button">ثبت یادداشت</button></div>
+              {accessState === "owner" && <div className="archive-note-form"><button onClick={() => setSubjectSmsOpenId(subjectSmsOpenId === detail.contentProjectId ? "" : detail.contentProjectId)} type="button">📨 پیامک تیم</button>{subjectSmsOpenId === detail.contentProjectId && <><b>دریافت‌کننده‌ها</b>{accessView.users.filter((person) => person.status === "active" && person.workPhone).map((person) => <label key={person.chatId}><input type="checkbox" checked={subjectSmsRecipientIds.includes(person.chatId)} onChange={() => setSubjectSmsRecipientIds((current) => current.includes(person.chatId) ? current.filter((id) => id !== person.chatId) : [...current, person.chatId])}/>{person.displayName || person.username || person.chatId}</label>)}<textarea maxLength={320} rows={3} value={subjectSmsText} onChange={(event) => setSubjectSmsText(event.target.value)} placeholder="متن کوتاه اعلان تیم"/><button disabled={!subjectSmsText.trim() || !subjectSmsRecipientIds.length} onClick={() => void sendSubjectTeamSms(detail)} type="button">ارسال پیامک</button></>}</div>}
+            </div>}</article>;
+          })}</div>
+        </details>
+      )}
 
       <section
         className={`card library-workspace ${activeTab === "library" ? "" : "tab-hidden"}`}
@@ -14836,7 +15919,19 @@ function App() {
         )}
       </section>
 
-      {activeTab === "video" && <VideoMakerWorkspace brand={brand} telegramInitData={telegram?.initData} openProjectId={videoProjectToOpen} onProjectOpened={() => setVideoProjectToOpen("")} />}
+      {activeTab === "video" && <VideoMakerWorkspace brand={brand} telegramInitData={telegram?.initData} openProjectId={videoProjectToOpen} onProjectOpened={() => setVideoProjectToOpen("")} videoSeed={videoSeed} />}
+
+      {activeTab === "voice" && (
+        <section className="card voice-workspace-shell">
+          <div className="section-heading">
+            <div>
+              <h2>تولید صدا با هوش مصنوعی</h2>
+              <p className="hint">تبدیل متن فارسی به خوانش طبیعی با موتورهای صوتی AvalAI.</p>
+            </div>
+          </div>
+          <VoiceMakerWorkspace telegramInitData={telegram?.initData} />
+        </section>
+      )}
 
       {activeTab === "news" && (
         <NewsSeekerWorkspace
@@ -14844,7 +15939,7 @@ function App() {
           busy={newsBusy}
           error={newsError}
           notice={newsNotice}
-          onBack={() => setActiveTab("create")}
+          onBack={() => navigateToTab("dashboard")}
           onCategory={setNewsCategory}
           onEdit={sendNewsToEditorial}
           onImage={sendNewsToImage}
@@ -14852,6 +15947,7 @@ function App() {
           onArchive={(item) => void saveNewsToArchive(item)}
           onRefresh={(category) => void requestNewsRefresh(category)}
           onSelect={setSelectedNewsSnapshotId}
+          requestedView={requestedNewsView}
           selectedSnapshotId={selectedNewsSnapshotId}
           snapshots={newsSnapshots}
           items={newsItems}
@@ -14866,7 +15962,12 @@ function App() {
       {activeTab === "club" && (
         <ClubAdmin
           telegramInitData={telegram?.initData}
-          onBack={() => setActiveTab("create")}
+          onBack={() => navigateToTab("dashboard")}
+          onSentToSubject={() => {
+            setNewsroomRefreshSignal((n) => n + 1);
+            void refreshNewsroomUnread();
+          }}
+          requestedView={requestedClubView}
           onClassifiedsSelected={(ads) => {
             setTemplateGroup("non_news");
             setTemplate("classifieds");
@@ -14920,7 +16021,7 @@ function App() {
           </article>
         )}
         {engagementError && <p className="error">{engagementError}</p>}
-        {engagementView === "settings" && accessState === "owner" && (
+        {engagementView === "settings" && isAdmin && (
           <>
             <EngagementKnowledgePanel
               articles={engagementSiteArticles}
@@ -14965,8 +16066,8 @@ function App() {
             onLoadMore={() => void loadMoreEngagementInbox()}
             onStoryContext={(story, context) => saveEngagementStoryContext(story, context)}
             onStoryRule={(story) => {
-              if (accessState !== "owner") {
-                setEngagementError("فعال‌سازی پاسخ خودکار استوری فقط برای مدیر اصلی مجاز است.");
+              if (!isAdmin) {
+                setEngagementError("فعال‌سازی پاسخ خودکار استوری فقط برای مدیران مجاز است.");
                 return;
               }
               if (!story.mediaId) {
@@ -15047,6 +16148,31 @@ function App() {
             loadingMore={engagementInboxLoadingMore}
             onLoadMore={() => void loadMoreEngagementInbox()}
             onOpenPost={(eventId) => void loadEngagementThread(eventId, "post")}
+            onPostRule={(post) => {
+              if (!isAdmin) {
+                setEngagementError("فعال‌سازی پاسخ خودکار کامنت فقط برای مدیران مجاز است.");
+                return;
+              }
+              if (!post.mediaId) {
+                setEngagementError("شناسهٔ این پست در دادهٔ دریافتی موجود نیست؛ قانون امن برای آن ساخته نشد.");
+                return;
+              }
+              setRuleAttachmentUploads([]);
+              setEditingEngagementRule({
+                ruleId: "",
+                name: "پاسخ کامنت این پست",
+                enabled: false,
+                accountIds: [post.accountId],
+                eventTypes: ["comment"],
+                match: { mode: "contains", text: "" },
+                action: { mode: "comment_reply", text: "", dmText: "", likeComment: false, character: "none" },
+                actions: [{ mode: "comment_reply", text: "", dmText: "", likeComment: false, character: "none" }],
+                priority: 100,
+                cooldownSeconds: 0,
+                scope: { kind: "post", accountId: post.accountId, mediaId: post.mediaId },
+              });
+              setEngagementView("rules");
+            }}
           />
         )}
         {engagementView === "inbox" && selectedInboxEventId && (
@@ -15346,6 +16472,11 @@ function App() {
                   const scopedAccount = engagementAccounts.find((item) => item.id === editingEngagementRule.scope?.accountId);
                   return <section className="rule-story-context"><b>شرط پاسخ برای همین استوری</b>{scopedStory ? <><EngagementMessageMedia item={scopedStory} /><small>{scopedAccount?.username ? `@${scopedAccount.username.replace(/^@/, "")}` : scopedStory.accountId} · {formatEngagementTime(scopedStory.storyPublishedAt || scopedStory.receivedAt)}</small></> : <small>رسانهٔ استوری در حافظهٔ فعلی موجود نیست؛ با این حال حساب و شناسهٔ استوری به‌صورت قفل‌شده روی قانون ثبت می‌شود.</small>}<code dir="ltr">{editingEngagementRule.scope.accountId} / {editingEngagementRule.scope.mediaId}</code></section>;
                 })()}
+                {editingEngagementRule.scope?.kind === "post" && (() => {
+                  const scopedPost = engagementInbox.find((item) => engagementAccountMatches(item.accountId, editingEngagementRule.scope?.accountId ?? "") && item.mediaId === editingEngagementRule.scope?.mediaId && isInstagramComment(item));
+                  const scopedAccount = engagementAccounts.find((item) => engagementAccountMatches(item.id, editingEngagementRule.scope?.accountId ?? ""));
+                  return <section className="rule-story-context"><b>شرط پاسخ برای کامنت‌های همین پست</b>{scopedPost ? <><div className="rule-post-context-row">{scopedPost.mediaThumbnail ? <img className="engagement-rule-thumbnail" src={scopedPost.mediaThumbnail} alt="پیش‌نمایش پست" /> : null}<div><small>{scopedAccount?.username ? `@${scopedAccount.username.replace(/^@/, "")}` : scopedPost.accountId}</small><p>{scopedPost.mediaCaption || "پست انتخاب‌شده"}</p></div></div></> : <small>پیش‌نمایش پست در حافظهٔ فعلی موجود نیست؛ با این حال حساب و شناسهٔ پست به‌صورت قفل‌شده روی قانون ثبت می‌شود.</small>}<div className="rule-post-context-actions"><code dir="ltr">{editingEngagementRule.scope.accountId} / {editingEngagementRule.scope.mediaId}</code><button className="link-button" onClick={() => setEditingEngagementRule({ ...editingEngagementRule, scope: undefined })} type="button">تبدیل به کامنت کلی</button></div></section>;
+                })()}
                 <fieldset>
                   <legend>دامنهٔ حساب‌ها</legend>
                   <div className="rule-account-options">
@@ -15358,7 +16489,7 @@ function App() {
                       engagementAccounts.map((account) => (
                         <label key={account.id}>
                           <input
-                            disabled={editingEngagementRule.scope?.kind === "story"}
+                            disabled={Boolean(editingEngagementRule.scope?.kind)}
                             checked={editingEngagementRule.accountIds.includes(
                               account.id,
                             )}
@@ -15391,23 +16522,76 @@ function App() {
                 <label>
                   رویداد
                   <select
-                    disabled={editingEngagementRule.scope?.kind === "story"}
+                    disabled={Boolean(editingEngagementRule.scope?.kind)}
                     multiple
                     value={editingEngagementRule.eventTypes}
-                    onChange={(event) =>
+                    onChange={(event) => {
+                      const nextEvents = Array.from(event.target.selectedOptions).map((item) => item.value);
+                      const isComment = nextEvents.includes("comment");
+                      const currentActions = editingEngagementRule.actions?.length ? editingEngagementRule.actions : [editingEngagementRule.action];
+                      const sanitizedActions = isComment
+                        ? currentActions
+                        : currentActions.map((item) => item.mode === "comment_reply" ? { ...item, mode: "auto_reply" } : item);
                       setEditingEngagementRule({
                         ...editingEngagementRule,
-                        eventTypes: Array.from(
-                          event.target.selectedOptions,
-                        ).map((item) => item.value),
-                      })
-                    }
+                        eventTypes: nextEvents,
+                        scope: isComment || editingEngagementRule.scope?.kind !== "post" ? editingEngagementRule.scope : undefined,
+                        action: sanitizedActions[0],
+                        actions: sanitizedActions,
+                      });
+                    }}
                   >
                     <option value="messaging">پیام مستقیم</option>
                     <option value="comment">کامنت</option>
                     <option value="story_reply">پاسخ استوری</option>
                   </select>
                 </label>
+                {(editingEngagementRule.eventTypes.includes("comment") && editingEngagementRule.scope?.kind !== "story") && (() => {
+                  const postChoices = Array.from(
+                    engagementInbox
+                      .filter((item) => isInstagramComment(item) && Boolean(item.mediaId))
+                      .reduce((map, item) => {
+                        const key = `${item.accountId}:${item.mediaId}`;
+                        if (!map.has(key)) map.set(key, item);
+                        return map;
+                      }, new Map<string, EngagementInboxItem>())
+                      .values(),
+                  );
+                  if (!postChoices.length && editingEngagementRule.scope?.kind !== "post") return null;
+                  const currentScopeKey = editingEngagementRule.scope?.kind === "post"
+                    ? `${editingEngagementRule.scope.accountId}:${editingEngagementRule.scope.mediaId}`
+                    : "";
+                  return (
+                    <label>
+                      محدودهٔ کامنت (کلی یا یک پست مشخص)
+                      <select
+                        value={currentScopeKey}
+                        onChange={(event) => {
+                          const key = event.target.value;
+                          if (!key) {
+                            setEditingEngagementRule({ ...editingEngagementRule, scope: undefined });
+                            return;
+                          }
+                          const chosen = postChoices.find((item) => `${item.accountId}:${item.mediaId}` === key);
+                          if (!chosen?.mediaId) return;
+                          setEditingEngagementRule({
+                            ...editingEngagementRule,
+                            accountIds: [chosen.accountId],
+                            eventTypes: ["comment"],
+                            scope: { kind: "post", accountId: chosen.accountId, mediaId: chosen.mediaId },
+                          });
+                        }}
+                      >
+                        <option value="">کامنت کلی (همهٔ پست‌های حساب‌های انتخاب‌شده)</option>
+                        {postChoices.map((post) => {
+                          const acc = engagementAccounts.find((item) => engagementAccountMatches(item.id, post.accountId));
+                          const label = `${acc?.username ? `@${acc.username.replace(/^@/, "")}` : post.accountId} — ${(post.mediaCaption || post.mediaId || "").slice(0, 48)}`;
+                          return <option key={`${post.accountId}:${post.mediaId}`} value={`${post.accountId}:${post.mediaId}`}>{label}</option>;
+                        })}
+                      </select>
+                    </label>
+                  );
+                })()}
                 <label>
                   شرط متن
                   <select
@@ -15452,29 +16636,134 @@ function App() {
                 <section className="rule-action-sequence">
                   {(editingEngagementRule.actions?.length ? editingEngagementRule.actions : [editingEngagementRule.action]).map((action, actionIndex) => {
                     const actions = editingEngagementRule.actions?.length ? editingEngagementRule.actions : [editingEngagementRule.action];
+                    const isCommentRule = editingEngagementRule.eventTypes.includes("comment") || editingEngagementRule.scope?.kind === "post";
+                    const canPickCommentReply = isCommentRule && (actionIndex === 0 || action.mode === "comment_reply");
                     const updateAction = (patch: Partial<typeof action>) => {
                       const next = actions.map((entry, index) => index === actionIndex ? { ...entry, ...patch } : entry);
                       setEditingEngagementRule({ ...editingEngagementRule, action: next[0], actions: next });
                     };
+                    const moveAction = (fromIndex: number, toIndex: number) => {
+                      if (toIndex < 0 || toIndex >= actions.length) return;
+                      const next = [...actions];
+                      const [moved] = next.splice(fromIndex, 1);
+                      next.splice(toIndex, 0, moved);
+                      setEditingEngagementRule({ ...editingEngagementRule, action: next[0], actions: next });
+                      setRuleAttachmentUploads([]);
+                    };
+                    const actionUploads = ruleAttachmentUploads.filter((item) => item.id.startsWith(`${actionIndex}:`));
                     return <fieldset className="rule-action-card" key={actionIndex}>
-                      <legend>پیام / اقدام {toPersianDigits(String(actionIndex + 1))}</legend>
-                      <label>نوع اقدام<select value={action.mode} onChange={(event) => updateAction({ mode: event.target.value })}>
-                        <option value="auto_reply">پاسخ خودکار ثابت</option>
-                        <option value="ai_auto_reply">چت خودکار با AI</option>
-                        <option value="conversation_tag">افزودن یا حذف برچسب</option>
-                        <option value="tag_admin">ارجاع و اعلان به ادمین</option>
-                        <option value="showcase">ارسال ویترین</option>
-                      </select></label>
+                      <legend>اقدام {toPersianDigits(String(actionIndex + 1))} — {ENGAGEMENT_ACTION_LABELS[action.mode] ?? action.mode}</legend>
+                      <div className="rule-action-toolbar">
+                        <label>نوع اقدام<select value={action.mode} onChange={(event) => { const nextMode = event.target.value; const next = actions.map((entry, index) => index === actionIndex ? applyEngagementActionMode(entry, nextMode) : entry); setEditingEngagementRule({ ...editingEngagementRule, action: next[0], actions: next }); }}>
+                          {canPickCommentReply && <option value="comment_reply">پاسخ به کامنت</option>}
+                          <option value="auto_reply">ارسال پیام</option>
+                          <option value="follow_gate">شرط فالو</option>
+                          <option value="ai_auto_reply">چت خودکار با AI</option>
+                          <option value="showcase">ارسال ویترین</option>
+                          <option value="conversation_tag">افزودن یا حذف برچسب</option>
+                          <option value="tag_admin">ارجاع و اعلان به ادمین</option>
+                        </select></label>
+                        {actions.length > 1 && <div className="rule-action-order">
+                          <button aria-label="انتقال به بالا" className="secondary" disabled={actionIndex === 0} onClick={() => moveAction(actionIndex, actionIndex - 1)} type="button">↑</button>
+                          <button aria-label="انتقال به پایین" className="secondary" disabled={actionIndex === actions.length - 1} onClick={() => moveAction(actionIndex, actionIndex + 1)} type="button">↓</button>
+                        </div>}
+                      </div>
+                      {action.mode === "comment_reply" && (
+                        <section className="rule-comment-reply-fields">
+                          <label className="provider-key-check">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(action.likeComment)}
+                              onChange={(event) => updateAction({ likeComment: event.target.checked })}
+                            />
+                            لایک کامنت
+                          </label>
+                          <small className="hint">در صورت پشتیبانی درگاه، کامنت لایک می‌شود (BoxAPI فعلاً عملیات لایک کامنت ندارد و بدون اختلال رد می‌شود).</small>
+                          <label>
+                            متن پاسخ به کامنت (پاسخ عمومی زیر کامنت)
+                            <textarea
+                              value={action.text}
+                              onChange={(event) => updateAction({ text: event.target.value })}
+                              placeholder="مثلاً: سلام! جزئیات کامل را برای شما در دایرکت فرستادیم 🌹"
+                              rows={3}
+                            />
+                          </label>
+                          <label>
+                            پیام اول در دایرکت به کامنت‌گذار (اختیاری)
+                            <textarea
+                              value={action.dmText ?? ""}
+                              onChange={(event) => updateAction({ dmText: event.target.value })}
+                              placeholder="اگر می‌خواهید همزمان اولین پیام دایرکت هم همین‌جا تنظیم شود بنویسید؛ در غیر این صورت برای ارسال بعد از شرط فالو خالی بگذارید."
+                              rows={3}
+                            />
+                            {(() => {
+                              const bytes = utf8ByteLength(action.dmText ?? "");
+                              const over = bytes > 1000;
+                              return <small className={over ? "error" : "hint"}>سقف پیام دایرکت: {toPersianDigits(String(bytes))} از ۱٬۰۰۰ بایت UTF-8{over ? " — متن را کوتاه‌تر کنید." : " — اگر اقدام بعدی «شرط فالو» است، پیام اصلی را بعد از شرط فالو در «ارسال پیام» بگذارید."}</small>;
+                            })()}
+                          </label>
+                        </section>
+                      )}
+                      {action.mode === "follow_gate" && (
+                        <section className="rule-follow-gate-fields">
+                          <small className="hint">اگر مخاطب از قبل پیج را فالو داشته باشد، این مرحله پرسیده نمی‌شود و اقدام‌های بعدی بلافاصله اجرا می‌شوند.</small>
+                          <label>
+                            پیام مربوط به شرط فالو
+                            <textarea
+                              value={action.text}
+                              onChange={(event) => updateAction({ text: event.target.value })}
+                              placeholder={DEFAULT_FOLLOW_GATE_PROMPT}
+                              rows={3}
+                            />
+                            {(() => {
+                              const bytes = utf8ByteLength(action.text ?? "");
+                              const over = bytes > 1000;
+                              return <small className={over ? "error" : "hint"}>{toPersianDigits(String(bytes))} از ۱٬۰۰۰ بایت UTF-8</small>;
+                            })()}
+                          </label>
+                          <label>
+                            متن دکمهٔ شرط فالو
+                            <input
+                              value={action.followButtonTitle ?? DEFAULT_FOLLOW_GATE_BUTTON}
+                              maxLength={80}
+                              onChange={(event) => updateAction({ followButtonTitle: event.target.value })}
+                              placeholder={DEFAULT_FOLLOW_GATE_BUTTON}
+                            />
+                          </label>
+                          <label>
+                            پیام در صورت ناموفق بودن فالو
+                            <textarea
+                              value={action.followFailText ?? DEFAULT_FOLLOW_GATE_FAIL_TEXT}
+                              onChange={(event) => updateAction({ followFailText: event.target.value })}
+                              placeholder={DEFAULT_FOLLOW_GATE_FAIL_TEXT}
+                              rows={3}
+                            />
+                            {(() => {
+                              const bytes = utf8ByteLength(action.followFailText ?? DEFAULT_FOLLOW_GATE_FAIL_TEXT);
+                              const over = bytes > 1000;
+                              return <small className={over ? "error" : "hint"}>{toPersianDigits(String(bytes))} از ۱٬۰۰۰ بایت UTF-8</small>;
+                            })()}
+                          </label>
+                          <label>
+                            متن دکمهٔ بررسی مجدد
+                            <input
+                              value={action.followRecheckButtonTitle ?? DEFAULT_FOLLOW_GATE_RECHECK_BUTTON}
+                              maxLength={80}
+                              onChange={(event) => updateAction({ followRecheckButtonTitle: event.target.value })}
+                              placeholder={DEFAULT_FOLLOW_GATE_RECHECK_BUTTON}
+                            />
+                          </label>
+                        </section>
+                      )}
                       {action.mode === "showcase" && <label>انتخاب ویترین<select value={action.showcaseCards?.[0]?.cardId ?? ""} onChange={(event) => { const selected = engagementShowcases.find((item) => item.cards[0]?.cardId === event.target.value); updateAction({ showcaseCards: selected?.cards ?? [] }); }}><option value="">انتخاب کنید</option>{engagementShowcases.map((item) => <option key={item.showcaseId} value={item.cards[0]?.cardId}>{item.name} · {item.cards.length} کارت</option>)}</select></label>}
                       {action.mode === "ai_auto_reply" && <label>شخصیت پاسخ<select value={action.character ?? "none"} onChange={(event) => updateAction({ character: event.target.value as "none" | "random" | "kamran" | "tara" })}>
                         <option value="none">هیچ‌کدام؛ لحن رسانه</option><option value="random">تصادفی بین کامران و تارا</option><option value="kamran">کامران</option><option value="tara">تارا</option>
                       </select></label>}
                       {action.mode === "conversation_tag" && <section className="rule-tag-action"><label>برچسب مشترک<select value={action.tagName ?? ""} onChange={(event) => updateAction({ tagName: event.target.value })}><option value="">انتخاب برچسب</option>{engagementTags.map((tag) => <option key={tag} value={tag}>{tag}</option>)}</select></label><label>عملیات<select value={action.tagOperation ?? "add"} onChange={(event) => updateAction({ tagOperation: event.target.value as "add" | "remove" })}><option value="add">افزودن به گفتگو</option><option value="remove">حذف از گفتگو</option></select></label><small className="hint">برچسب فقط از فهرست مشترک انتخاب می‌شود و بدون ارسال پیام روی همهٔ پیام‌های همین مخاطب در همین پیج اعمال می‌شود.</small></section>}
-                      {action.mode !== "showcase" && action.mode !== "conversation_tag" && <label>{action.mode === "ai_auto_reply" ? "دستور اختصاصی برای AI" : "متن پاسخ دایرکت"}<textarea value={action.text} onChange={(event) => updateAction({ text: event.target.value })} placeholder="متن پاسخ دایرکت یا دستور پاسخ" rows={4} />{action.mode === "auto_reply" && (() => { const bytes = utf8ByteLength(action.text ?? ""); const over = bytes > 1000; return <small className={over ? "error" : "hint"}>سقف پیام دایرکت اینستاگرام: {toPersianDigits(String(bytes))} از ۱٬۰۰۰ بایت UTF-8 {over ? "— متن را کوتاه کنید یا با «افزودن پاسخ / اقدام دیگر» به چند پیام جدا تقسیم کنید." : "— برای متن بلند، پیام بعدی را به‌عنوان اقدام جدا اضافه کنید."}</small>; })()}</label>}
-                      {editingEngagementRule.eventTypes?.includes("comment") && action.mode !== "conversation_tag" && <label>ریپلای عمومی کامنت<textarea value={action.commentReplyText ?? ""} onChange={(event) => updateAction({ commentReplyText: event.target.value })} placeholder="توضیحات تکمیلی در دایرکت برای شما ارسال شد." rows={2} /><small className="hint">این متن فقط زیر کامنت نمایش داده می‌شود؛ متن بالا و فایل‌ها به دایرکت فرستاده می‌شوند.</small></label>}
+                      {!["showcase", "conversation_tag", "comment_reply", "follow_gate"].includes(action.mode) && <label>{action.mode === "ai_auto_reply" ? "دستور اختصاصی برای AI" : "متن پیام"}<textarea value={action.text} onChange={(event) => updateAction({ text: event.target.value })} placeholder="متن پیام یا دستور پاسخ" rows={4} />{action.mode === "auto_reply" && (() => { const bytes = utf8ByteLength(action.text ?? ""); const over = bytes > 1000; return <small className={over ? "error" : "hint"}>سقف پیام دایرکت اینستاگرام: {toPersianDigits(String(bytes))} از ۱٬۰۰۰ بایت UTF-8 {over ? "— متن را کوتاه کنید یا با «افزودن پیام / اقدام دیگر» به چند پیام جدا تقسیم کنید." : "— برای متن بلند، پیام بعدی را به‌عنوان اقدام جدا اضافه کنید."}</small>; })()}</label>}
                       {action.mode === "showcase" && <section className="rule-showcase-preview"><div className="rule-showcase-preview-heading"><b>محتوای ویترین انتخاب‌شده</b>{(() => { const selected = engagementShowcases.find((item) => item.cards.length === (action.showcaseCards?.length ?? 0) && item.cards[0]?.cardId === action.showcaseCards?.[0]?.cardId); return selected ? <button className="link-button" onClick={() => { setEditingShowcase(selected); setEngagementView("settings"); }} type="button">ویرایش ویترین</button> : null; })()}</div>{(action.showcaseCards ?? []).map((card) => <article key={card.cardId}><img src={card.image?.url} alt="" /><div><b>{card.title}</b><small>{card.subtitle}</small><span>{(card.buttons ?? []).map((button) => button.title).filter(Boolean).join(" · ") || "بدون دکمه"}</span></div></article>)}{!(action.showcaseCards?.length) && <small className="hint">ابتدا یک ویترین انتخاب کنید.</small>}</section>}
                       {action.mode === "ai_auto_reply" && <label>ادامهٔ مکالمه تا چند پیام<input inputMode="numeric" min={1} max={50} onChange={(event) => updateAction({ conversationMaxMessages: Math.min(50, Math.max(1, Number(event.target.value) || 1)) })} value={action.conversationMaxMessages ?? 5} /><small>AI این تعداد پیامِ مخاطب را (با احتساب پیام فعال‌کننده) پاسخ می‌دهد و در همهٔ نوبت‌ها از تاریخچهٔ همین گفت‌وگو و پیج فعلی استفاده می‌کند.</small></label>}
-                      {action.mode !== "showcase" && action.mode !== "conversation_tag" && <details className="rule-buttons-editor">
+                      {!["showcase", "conversation_tag", "comment_reply", "follow_gate"].includes(action.mode) && <details className="rule-buttons-editor">
                         <summary>دکمه‌های پیام (اختیاری)</summary><small>حداکثر ۳ دکمه؛ لینک یا مقدار بازگشتی BoxAPI.</small>
                         {[0, 1, 2].map((index) => {
                           const button = action.buttons?.[index] ?? { type: "postback" as const, title: "", payload: "" };
@@ -15485,13 +16774,13 @@ function App() {
                           return <div className="rule-button-row" key={index}><select aria-label={`نوع دکمه ${index + 1}`} value={button.type ?? "postback"} onChange={(event) => updateButton({ type: event.target.value as "postback" | "web_url" })}><option value="postback">انتخابی</option><option value="web_url">لینک</option></select><input aria-label={`عنوان دکمه ${index + 1}`} value={button.title} onChange={(event) => updateButton({ title: event.target.value })} placeholder={`عنوان دکمه ${index + 1}`} />{button.type === "web_url" ? <input aria-label={`لینک دکمه ${index + 1}`} value={button.url ?? ""} onChange={(event) => updateButton({ url: event.target.value, payload: undefined })} placeholder="https://…" /> : <input aria-label={`مقدار دکمه ${index + 1}`} value={button.payload ?? ""} onChange={(event) => updateButton({ payload: event.target.value, url: undefined })} placeholder="مقدار بازگشتی" />}</div>;
                         })}
                       </details>}
-                      {action.mode !== "conversation_tag" && <label className="rule-attachment-picker">فایل همراه (تصویر، ویدئو، ویس یا PDF)<input accept="image/jpeg,image/png,image/webp,video/mp4,video/ogg,video/quicktime,video/webm,audio/mp4,audio/x-m4a,audio/wav,application/pdf" multiple disabled={engagementBusy} onChange={(event) => { const files = Array.from(event.target.files ?? []); event.currentTarget.value = ""; void addEngagementRuleAttachments(actionIndex, files); }} type="file" /><small>فایل را انتخاب کنید، نوار پیشرفت تا ذخیرهٔ امن کامل می‌شود؛ سپس حتماً «ذخیرهٔ قانون» را بزنید تا به این اقدام متصل شود.</small></label>}
-                      {ruleAttachmentUploads.length > 0 && <div className="rule-attachment-uploads"><UploadQueueRows items={ruleAttachmentUploads} /></div>}
-                      {(action.attachments ?? []).length > 0 && <div className="rule-attachment-list">{action.attachments?.map((attachment) => <article key={attachment.attachmentId}>{attachment.kind === "image" && attachment.url ? <img src={attachment.url} alt={attachment.filename} /> : <span aria-hidden="true">{attachment.kind === "video" ? "🎬" : attachment.kind === "audio" ? "🎙" : "📎"}</span>}<div><b>{attachment.filename}</b><small>{attachment.mimeType}</small></div><button aria-label={`حذف ${attachment.filename}`} onClick={() => updateAction({ attachments: (action.attachments ?? []).filter((item) => item.attachmentId !== attachment.attachmentId) })} type="button">×</button></article>)}</div>}
-                      {actions.length > 1 && <button className="danger-link" onClick={() => { const next = actions.filter((_, index) => index !== actionIndex); setEditingEngagementRule({ ...editingEngagementRule, action: next[0], actions: next }); }} type="button">حذف این اقدام</button>}
+                      {!["conversation_tag", "comment_reply", "follow_gate", "showcase"].includes(action.mode) && <label className="rule-attachment-picker">فایل همراه اقدام {toPersianDigits(String(actionIndex + 1))} (تصویر، ویدئو، ویس یا PDF)<input accept="image/jpeg,image/png,image/webp,video/mp4,video/ogg,video/quicktime,video/webm,audio/mp4,audio/x-m4a,audio/wav,application/pdf" multiple disabled={engagementBusy} onChange={(event) => { const files = Array.from(event.target.files ?? []); event.currentTarget.value = ""; void addEngagementRuleAttachments(actionIndex, files); }} type="file" /><small>فایل فقط به همین اقدام {toPersianDigits(String(actionIndex + 1))} متصل می‌شود؛ پس از پایان بارگذاری «ذخیرهٔ قانون» را بزنید.</small></label>}
+                      {actionUploads.length > 0 && <div className="rule-attachment-uploads"><UploadQueueRows items={actionUploads} /></div>}
+                      {(action.attachments ?? []).length > 0 && <div className="rule-attachment-list-wrap"><small className="rule-attachment-owner">پیوست‌های پیام / اقدام {toPersianDigits(String(actionIndex + 1))} ({ENGAGEMENT_ACTION_LABELS[action.mode] ?? action.mode}):</small><div className="rule-attachment-list">{action.attachments?.map((attachment) => <article key={attachment.attachmentId}>{attachment.kind === "image" && attachment.url ? <img src={attachment.url} alt={attachment.filename} /> : <span aria-hidden="true">{attachment.kind === "video" ? "🎬" : attachment.kind === "audio" ? "🎙" : "📎"}</span>}<div><b>{attachment.filename}</b><small>{attachment.mimeType}</small></div><button aria-label={`حذف ${attachment.filename}`} onClick={() => updateAction({ attachments: (action.attachments ?? []).filter((item) => item.attachmentId !== attachment.attachmentId) })} type="button">×</button></article>)}</div></div>}
+                      {actions.length > 1 && <button className="danger-link" onClick={() => { const next = actions.filter((_, index) => index !== actionIndex); setEditingEngagementRule({ ...editingEngagementRule, action: next[0], actions: next }); setRuleAttachmentUploads([]); }} type="button">حذف این اقدام</button>}
                     </fieldset>;
                   })}
-                  <button className="secondary" onClick={() => { const actions = editingEngagementRule.actions?.length ? editingEngagementRule.actions : [editingEngagementRule.action]; const next = [...actions, { mode: "auto_reply", text: "", character: "none" as const }]; setEditingEngagementRule({ ...editingEngagementRule, action: next[0], actions: next }); }} type="button">+ افزودن پاسخ / اقدام دیگر</button>
+                  <button className="secondary" onClick={() => { const actions = editingEngagementRule.actions?.length ? editingEngagementRule.actions : [editingEngagementRule.action]; const next = [...actions, { mode: "auto_reply", text: "", character: "none" as const }]; setEditingEngagementRule({ ...editingEngagementRule, action: next[0], actions: next }); }} type="button">+ افزودن پیام / اقدام دیگر</button>
                 </section>
                 <div className="rule-inline">
                   <label>
@@ -15548,7 +16837,10 @@ function App() {
                   </button>
                   <button
                     className="secondary"
-                    onClick={() => setEditingEngagementRule(undefined)}
+                    onClick={() => {
+                      setRuleAttachmentUploads([]);
+                      setEditingEngagementRule(undefined);
+                    }}
                     type="button"
                   >
                     لغو
@@ -15575,15 +16867,23 @@ function App() {
                     <b>{rule.name}</b>
                     <small>
                       {rule.enabled ? "فعال" : "پیش‌نویس"} ·{" "}
-                      {rule.eventTypes.join("، ") || "همهٔ رویدادها"} ·{" "}
-                      {rule.action.mode === "approval"
-                        ? "نیازمند تأیید"
-                        : rule.action.mode}
+                      {rule.scope?.kind === "post"
+                        ? "کامنت پست مشخص"
+                        : rule.scope?.kind === "story"
+                          ? "استوری مشخص"
+                          : (rule.eventTypes.map((type) => type === "comment" ? "کامنت" : type === "story_reply" ? "پاسخ استوری" : type === "messaging" ? "پیام مستقیم" : type).join("، ") || "همهٔ رویدادها")}{" "}
+                      ·{" "}
+                      {(rule.actions?.length ? rule.actions : [rule.action])
+                        .map((item) => ENGAGEMENT_ACTION_LABELS[item.mode] ?? item.mode)
+                        .join(" ← ")}
                     </small>
                     <div>
                       <button
                         className="link-button"
-                        onClick={() => setEditingEngagementRule(rule)}
+                        onClick={() => {
+                          setRuleAttachmentUploads([]);
+                          setEditingEngagementRule(rule);
+                        }}
                         type="button"
                       >
                         ویرایش
@@ -15614,9 +16914,9 @@ function App() {
         )}
         {engagementView === "settings" && (
           <section className="engagement-panel engagement-settings-page">
-            {accessState !== "owner" ? (
+            {!isAdmin ? (
               <p className="error">
-                تنظیمات اتصال فقط برای مدیر اصلی در دسترس است.
+                تنظیمات اتصال فقط برای مدیران در دسترس است.
               </p>
             ) : (
               <>
@@ -15627,12 +16927,13 @@ function App() {
                 </section>
                 {editingShowcase && <section className="showcase-buttons-workbench"><h3>دکمه‌های کارت‌های ویترین</h3><p className="hint">برای هر کارت حداکثر سه دکمهٔ مستقل تعریف کنید؛ تغییرات همراه با ذخیرهٔ ویترین ثبت می‌شوند.</p>{editingShowcase.cards.map((card, index) => <article key={card.cardId}><b>کارت {toPersianDigits(String(index + 1))}: {card.title || "بدون عنوان"}</b><ShowcaseButtonsEditor card={card} onChange={(buttons) => setEditingShowcase({ ...editingShowcase, cards: editingShowcase.cards.map((item, itemIndex) => itemIndex === index ? { ...item, buttons } : item) })} /></article>)}</section>}
                 <h3>اتصال‌های اینستاگرام</h3>
+                {!isOwner && (
+                  <p className="hint">
+                    ثبت یا حذف کلیدهای API اتصال اینستاگرام و فروش فقط در اختیار مدیر اصلی است؛ شما می‌توانید حساب‌ها را همگام‌سازی کنید.
+                  </p>
+                )}
                 {engagementConnections.some(connection => connection.managed) && <div className="engagement-panel"><b>اتصال مرکزی تازه سیستم فعال است</b><p className="hint">توکن ارتباط روی سرور استودیو ثبت شده است و نیازی به واردکردن کلید BoxAPI ندارید. فقط پیج‌هایی که در تازه سیستم برای استودیو مجاز شده‌اند، اینجا نمایش داده می‌شوند.</p></div>}
-                <p className="hint">
-                  برای هر اشتراک تک‌حسابی یک اتصال بسازید. کلید API پس از ذخیره
-                  پنهان می‌شود و فقط هنگام درخواست سرور استفاده خواهد شد.
-                </p>
-                {!engagementConnections.some(connection => connection.managed) && <div className="connection-form">
+                {isOwner && !engagementConnections.some(connection => connection.managed) && <div className="connection-form">
                   <label>
                     نام اتصال
                     <input
@@ -15703,7 +17004,7 @@ function App() {
                           {!connection.managed && <>· {connection.baseUrl}</>}
                         </small>
                       </button>
-                      {!connection.managed && <button
+                      {isOwner && !connection.managed && <button
                         className="link-button"
                         onClick={() =>
                           void deleteEngagementConnection(
@@ -15770,6 +17071,7 @@ function App() {
                     </div>
                   </section>
                 )}
+                {isOwner && (
                 <section className="connected-account-management">
                   <h3>اتصال فروش تازه‌سیستم</h3>
                   <p className="hint">نشانی API داخلی، ثابت و پنهان است. فقط توکنی را وارد کنید که برای tenant کلام‌اپ ساخته شده باشد؛ پس از ذخیره نمایش داده نمی‌شود و لیدهای اینستاگرام با وضعیت «جدید» ثبت خواهند شد.</p>
@@ -15780,6 +17082,7 @@ function App() {
                   </div>
                   <small>{salesIntegration.tested ? `اتصال تأیید شد؛ ${salesIntegration.fieldCount ?? 0} فیلد و ${salesIntegration.personaCount ?? 0} پرسونا در دسترس است.` : salesIntegration.configured ? "اتصال امن ذخیره شده است؛ برای تأیید، آزمون اتصال را بزنید." : "هنوز اتصال فروش ثبت نشده است."}</small>
                 </section>
+                )}
               </>
             )}
           </section>
@@ -15807,7 +17110,7 @@ function App() {
             >
               <span>⚡</span>قوانین
             </button>
-            {accessState === "owner" && (
+            {isAdmin && (
               <button
                 className={engagementView === "settings" ? "active" : ""}
                 onClick={() => setEngagementView("settings")}
@@ -15819,76 +17122,131 @@ function App() {
           </nav>
           <button
             className="engagement-back"
-            onClick={() => setActiveTab("create")}
+            onClick={() => navigateToTab("dashboard")}
             type="button"
           >
-            <span>✦</span>استودیو
+            <span>⌂</span>داشبورد
           </button>
         </footer>
       </section>
 
+      {isAdmin && (
       <section
         className={`card ${activeTab === "settings" ? "" : "tab-hidden"}`}
       >
-        {accessState === "owner" && <VideoAssetManager telegramInitData={telegram?.initData} />}
-        <h2>۵. تنظیمات دسترسی</h2>
+        <div className="section-heading">
+          <div>
+            <h2>تنظیمات استودیو</h2>
+            <p className="hint">اعلان‌های مرورگر، رسانهٔ پیش‌فرض و بانک تصاویر مرجع مجریان و لوکیشن‌ها.</p>
+          </div>
+          <span className="pill">
+            {browserPushState === "enabled" ? "اعلان فعال" : browserPushState === "unavailable" ? "اعلان غیرفعال" : "اعلان در انتظار فعال‌سازی"}
+          </span>
+        </div>
+        <div className="choices">
+          <button
+            className="secondary"
+            disabled={browserPushState === "enabled"}
+            onClick={() => void enableBrowserPush()}
+            type="button"
+          >
+            {browserPushState === "enabled" ? "اعلان مرورگر فعال است" : "فعال‌سازی اعلان مرورگر"}
+          </button>
+          <button
+            className="secondary"
+            onClick={() => navigateToTab("ai-settings")}
+            type="button"
+          >
+            رفتن به تنظیمات AI
+          </button>
+          <button
+            className="secondary"
+            onClick={() => navigateToTab("users")}
+            type="button"
+          >
+            مدیریت کاربران
+          </button>
+        </div>
+        <VideoAssetManager telegramInitData={telegram?.initData} />
+      </section>
+      )}
+
+      {isAdmin && (
+      <section
+        className={`card ${activeTab === "users" ? "" : "tab-hidden"}`}
+      >
+        <h2>مدیریت کاربران و دسترسی‌ها</h2>
         <p className="hint">
           مدیر اصلی: <span dir="ltr">605598559</span>. ورودِ افراد جدید به‌صورت
           درخواست ثبت و برای مدیر اصلی در تلگرام اعلان می‌شود.
+          {!isOwner && " ادمین‌های مجاز می‌توانند کاربران عادی را تأیید یا مسدود کنند؛ تغییر سطح ادمین فقط با مدیر اصلی است."}
         </p>
-        {accessState === "pending" && (
-          <p className="error">
-            درخواست دسترسی شما ثبت شده و در انتظار تأیید مدیر است.
-          </p>
-        )}
-        {accessState === "revoked" || accessState === "rejected" ? (
-          <p className="error">دسترسی این حساب فعال نیست.</p>
-        ) : null}
-        {["owner", "active"].includes(accessState) && (
-          <>
-            {accessState === "owner" && <>
-              <label>
-                افزودن مستقیم Chat ID
-                <input
-                  dir="ltr"
-                  inputMode="numeric"
-                  value={chatIdToAdd}
-                  onChange={(event) => setChatIdToAdd(event.target.value)}
-                  placeholder="مثلاً 605598559"
-                />
-              </label>
-              <button
-                className="primary"
-                disabled={!/^\d{5,20}$/.test(chatIdToAdd)}
-                onClick={() => refreshAccess("add", chatIdToAdd)}
-                type="button"
-              >
-                افزودن دسترسی
-              </button>
-            </>}
-            {accessState === "active" && <p className="hint">فهرست کاربران برای ادمین فعال قابل مشاهده است؛ تغییر دسترسی‌ها فقط با مدیر اصلی انجام می‌شود.</p>}
-            <div className="access-list">
-              {accessView.users.map((user) => (
+        <>
+          <label>
+            افزودن مستقیم Chat ID
+            <input
+              dir="ltr"
+              inputMode="numeric"
+              value={chatIdToAdd}
+              onChange={(event) => setChatIdToAdd(event.target.value)}
+              placeholder="مثلاً 605598559"
+            />
+          </label>
+          <button
+            className="primary"
+            disabled={!/^\d{5,20}$/.test(chatIdToAdd)}
+            onClick={() => refreshAccess("add", chatIdToAdd)}
+            type="button"
+          >
+            افزودن دسترسی
+          </button>
+          <div className="access-list">
+            {accessView.users.map((user) => {
+              const rowRole = user.role === "owner" || user.status === "owner" ? "owner" : user.role === "admin" ? "admin" : "member";
+              const canManageRow = isOwner ? user.status !== "owner" : rowRole === "member";
+              return (
                 <div className="access-row" key={user.chatId}>
-                  <span dir="ltr">{user.chatId}</span>
-                  <b>
-                    {user.status === "owner"
-                      ? "مدیر اصلی"
-                      : user.status === "active"
-                        ? "فعال"
-                        : user.status === "pending"
-                          ? "در انتظار"
-                          : "غیرفعال"}
-                  </b>
-                  {accessState === "owner" && <label>شمارهٔ کاری<input dir="ltr" defaultValue={user.workPhone ?? ""} inputMode="tel" onBlur={(event) => { if (event.currentTarget.value !== (user.workPhone ?? "")) void refreshAccess("set_contact", user.chatId, event.currentTarget.value); }} placeholder="09xxxxxxxxx" /></label>}
-                  {accessState === "owner" && user.status !== "owner" && (
+                  <div className="access-row-head">
+                    <UserAvatar
+                      avatarUrl={user.avatarUrl}
+                      name={user.displayName || user.username || user.chatId}
+                      size={32}
+                    />
+                    <strong>{user.displayName || (user.username ? `@${user.username}` : user.chatId)}</strong>
+                    <span dir="ltr">{user.chatId}</span>
+                    {user.username && <small dir="ltr">@{user.username}</small>}
+                    <b>
+                      {user.status === "owner"
+                        ? "مدیر اصلی"
+                        : user.status === "active"
+                          ? rowRole === "admin" ? "ادمین" : "فعال"
+                          : user.status === "pending"
+                            ? "در انتظار"
+                            : "غیرفعال"}
+                    </b>
+                  </div>
+                  {(isOwner || rowRole === "member") && (
+                    <label>
+                      شمارهٔ کاری
+                      <input
+                        dir="ltr"
+                        defaultValue={user.workPhone ?? ""}
+                        inputMode="tel"
+                        onBlur={(event) => {
+                          if (event.currentTarget.value !== (user.workPhone ?? "")) {
+                            void refreshAccess("set_contact", user.chatId, event.currentTarget.value);
+                          }
+                        }}
+                        placeholder="09xxxxxxxxx"
+                      />
+                    </label>
+                  )}
+                  {canManageRow && (
                     <div className="access-actions">
                       {user.status === "pending" && (
                         <>
                           <button
-                            onClick={() =>
-                              refreshAccess("approve", user.chatId)
-                            }
+                            onClick={() => refreshAccess("approve", user.chatId)}
                             type="button"
                           >
                             تأیید
@@ -15900,7 +17258,23 @@ function App() {
                             رد
                           </button>
                         </>
-                      )}{" "}
+                      )}
+                      {user.status === "active" && isOwner && (
+                        <button
+                          className="secondary"
+                          onClick={() =>
+                            void refreshAccess(
+                              "set_role",
+                              user.chatId,
+                              "",
+                              rowRole === "admin" ? "member" : "admin",
+                            )
+                          }
+                          type="button"
+                        >
+                          {rowRole === "admin" ? "لغو دسترسی ادمین" : "ارتقا به ادمین"}
+                        </button>
+                      )}
                       {user.status === "active" && (
                         <button
                           onClick={() => refreshAccess("revoke", user.chatId)}
@@ -15912,109 +17286,114 @@ function App() {
                     </div>
                   )}
                 </div>
-              ))}
-            </div>
-          </>
-        )}
+              );
+            })}
+          </div>
+        </>
       </section>
+      )}
 
+      {isAdmin && (
       <section
-        className={`card ${activeTab === "settings" ? "" : "tab-hidden"}`}
+        className={`card ${activeTab === "users" ? "" : "tab-hidden"}`}
       >
-        <h2>۶. حساب ورود با نام کاربری</h2>
+        <h2>حساب ورود با نام کاربری</h2>
         <p className="hint">
           ورود با موبایل از شمارهٔ کاریِ ثبت‌شده در فهرست دسترسی‌ها استفاده می‌کند.
           این بخش فقط برای ساخت یا تغییر ورود جایگزین با نام کاربری و رمز عبور است.
         </p>
-        {accessState === "owner" && (
-          <>
-            <label>
-              Chat ID ادمین
-              <input
-                dir="ltr"
-                inputMode="numeric"
-                value={webAccountChatId}
-                onChange={(event) => setWebAccountChatId(event.target.value)}
-                required
-              />
-            </label>
-            <label>
-              نام کاربری وب
-              <input
-                dir="ltr"
-                autoComplete="off"
-                value={webAccountUsername}
-                onChange={(event) =>
-                  setWebAccountUsername(event.target.value.toLowerCase())
-                }
-                placeholder="مثلاً editor.golbahar"
-                required
-              />
-            </label>
-            <label>
-              رمز اولیه (حداقل ۸ کاراکتر)
-              <div className="password-input">
-                <input
-                  dir="ltr"
-                  autoComplete="new-password"
-                  type={showWebAccountPassword ? "text" : "password"}
-                  value={webAccountPassword}
-                  onChange={(event) =>
-                    setWebAccountPassword(event.target.value)
-                  }
-                  required
-                />
-                <button
-                  aria-label={
-                    showWebAccountPassword ? "مخفی‌کردن رمز" : "نمایش رمز"
-                  }
-                  onClick={() =>
-                    setShowWebAccountPassword((current) => !current)
-                  }
-                  type="button"
-                >
-                  {showWebAccountPassword ? "🙈" : "👁"}
-                </button>
-              </div>
-            </label>
-            <button
-              className="primary"
-              disabled={
-                !/^\d{5,20}$/.test(webAccountChatId) ||
-                !/^[a-z0-9][a-z0-9._-]{2,31}$/.test(webAccountUsername) ||
-                webAccountPassword.length < 8
+        <>
+          <label>
+            Chat ID کاربر
+            <input
+              dir="ltr"
+              inputMode="numeric"
+              value={webAccountChatId}
+              onChange={(event) => setWebAccountChatId(event.target.value)}
+              required
+            />
+          </label>
+          <label>
+            نام کاربری وب
+            <input
+              dir="ltr"
+              autoComplete="off"
+              value={webAccountUsername}
+              onChange={(event) =>
+                setWebAccountUsername(event.target.value.toLowerCase())
               }
-              onClick={() => void provisionWebAccount()}
-              type="button"
-            >
-              فعال‌سازی حساب نام کاربری
-            </button>
-            <div className="access-list web-account-list">
-              {accessView.users
-                .filter((user) => user.webEnabled)
-                .map((user) => (
-                  <div className="access-row" key={`web-${user.chatId}`}>
-                    <span dir="ltr">{user.webUsername}</span>
-                    <small>متصل به {user.chatId}</small>
-                    <button
-                      onClick={() => void disableWebAccount(user.chatId)}
-                      type="button"
-                    >
-                      غیرفعال‌سازی ورود وب
-                    </button>
-                  </div>
-                ))}
+              placeholder="مثلاً editor.golbahar"
+              required
+            />
+          </label>
+          <label>
+            رمز اولیه (حداقل ۸ کاراکتر)
+            <div className="password-input">
+              <input
+                dir="ltr"
+                autoComplete="new-password"
+                type={showWebAccountPassword ? "text" : "password"}
+                value={webAccountPassword}
+                onChange={(event) =>
+                  setWebAccountPassword(event.target.value)
+                }
+                required
+              />
+              <button
+                aria-label={
+                  showWebAccountPassword ? "مخفی‌کردن رمز" : "نمایش رمز"
+                }
+                onClick={() =>
+                  setShowWebAccountPassword((current) => !current)
+                }
+                type="button"
+              >
+                {showWebAccountPassword ? "مخفی" : "نمایش"}
+              </button>
             </div>
-          </>
-        )}
+          </label>
+          <button
+            className="primary"
+            disabled={
+              !/^\d{5,20}$/.test(webAccountChatId) ||
+              !/^[a-z0-9][a-z0-9._-]{2,31}$/.test(webAccountUsername) ||
+              webAccountPassword.length < 8
+            }
+            onClick={() => void provisionWebAccount()}
+            type="button"
+          >
+            فعال‌سازی حساب نام کاربری
+          </button>
+          <div className="access-list web-account-list">
+            {accessView.users
+              .filter((user) => user.webEnabled && (isOwner || (user.status !== "owner" && user.role !== "admin")))
+              .map((user) => (
+                <div className="access-row" key={`web-${user.chatId}`}>
+                  <span dir="ltr">{user.webUsername}</span>
+                  <small>متصل به {user.chatId}</small>
+                  <button
+                    onClick={() => void disableWebAccount(user.chatId)}
+                    type="button"
+                  >
+                    غیرفعال‌سازی ورود وب
+                  </button>
+                </div>
+              ))}
+          </div>
+        </>
       </section>
+      )}
 
+      {isAdmin && (
       <section
-        className={`card ${activeTab === "settings" ? "" : "tab-hidden"}`}
+        className={`card ${activeTab === "ai-settings" ? "" : "tab-hidden"}`}
       >
-        <h2>۷. موتور تصویرساز</h2>
+        <h2>موتور تصویرساز</h2>
         <p className="hint">این انتخاب، پیش‌فرض درخواست‌های بعدی است. در فرم ساخت تصویر هر کاربر می‌تواند فقط برای همان درخواست موتور و کیفیت را تغییر دهد.</p>
-        {accessState === "owner" && imageModelSettings && (
+        {!isOwner && (
+          <p className="hint">کلیدهای خام API سرویس‌ها فقط برای مدیر اصلی قابل مشاهده است؛ انتخاب مدل‌های پیش‌فرض و ویرایش پرامپت‌ها در اختیار شماست.</p>
+        )}
+        {imageModelSettings && (
           <label>
             مدل پیش‌فرض
             <select
@@ -16029,15 +17408,17 @@ function App() {
           </label>
         )}
       </section>
+      )}
 
+      {isAdmin && (
       <section
-        className={`card ${activeTab === "settings" ? "" : "tab-hidden"}`}
+        className={`card ${activeTab === "ai-settings" ? "" : "tab-hidden"}`}
       >
-        <h2>۸. موتورهای متنی</h2>
-        {activeTab === 'settings' && accessState === 'owner' && <AiProviderKeysPanel telegramInitData={telegram?.initData}
+        <h2>موتورهای متنی و کلیدهای سرویس</h2>
+        {activeTab === "ai-settings" && isOwner && <AiProviderKeysPanel telegramInitData={telegram?.initData}
           onChanged={() => { void refreshTextModelSettings(); void refreshVoiceModelSettings(); void refreshTranscriptionModelSettings(); }} />}
         <p className="hint">برای ویرایش خبر، پاسخ‌گویی، تحلیل و ساخت پرامپت ویدیو می‌توانید مدل مستقلی از AvalAI یا تارس انتخاب کنید. مدل‌های تارس پس از تنظیم کلید سرور قابل انتخاب‌اند.</p>
-        {accessState === "owner" && textModelSettings && (
+        {textModelSettings && (
           <div className="form-grid">
             <label>
               موتور ویرایش خبر
@@ -16091,13 +17472,15 @@ function App() {
           </div>
         )}
       </section>
+      )}
 
+      {isAdmin && (
       <section
-        className={`card ${activeTab === "settings" ? "" : "tab-hidden"}`}
+        className={`card ${activeTab === "ai-settings" ? "" : "tab-hidden"}`}
       >
-        <h2>۹. موتور پیش‌فرض صدا</h2>
+        <h2>موتور پیش‌فرض صدا</h2>
         <p className="hint">تولید صدا از همان حساب AvalAI انجام می‌شود. انتخاب اینجا فقط پیش‌فرض تب «تولید صدا» است و برای هر خوانش قابل تغییر خواهد بود.</p>
-        {accessState === "owner" && voiceModelSettings && (() => {
+        {voiceModelSettings && (() => {
           const selectedEngine = voiceModelSettings.engines.find((item) => item.id === voiceModelSettings.defaultVoiceEngine);
           return <div className="form-grid">
             <label>موتور پیش‌فرض<select disabled={voiceModelSaving} value={voiceModelSettings.defaultVoiceEngine} onChange={(event) => {
@@ -16108,19 +17491,23 @@ function App() {
           </div>;
         })()}
       </section>
+      )}
 
+      {isAdmin && (
       <section
-        className={`card ${activeTab === "settings" ? "" : "tab-hidden"}`}
+        className={`card ${activeTab === "ai-settings" ? "" : "tab-hidden"}`}
       >
-        <h2>۱۰. موتور تبدیل صوت به متن</h2>
+        <h2>موتور تبدیل صوت به متن</h2>
         <p className="hint">این انتخاب برای بخش «افزودن از فایل‌های صوتی» در ویرایش متن است. فایل ابتدا پایدار ذخیره می‌شود و سپس با همین موتور پیاده‌سازی خواهد شد.</p>
-        {accessState === "owner" && transcriptionModelSettings && <label>موتور پیش‌فرض<select disabled={transcriptionModelSaving || !transcriptionModelSettings.available} value={transcriptionModelSettings.defaultTranscriptionModel} onChange={(event) => void saveTranscriptionModel(event.target.value)}>{transcriptionModelSettings.models.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}</select><small className="hint">{transcriptionModelSettings.models.find((model) => model.id === transcriptionModelSettings.defaultTranscriptionModel)?.description}</small></label>}
+        {transcriptionModelSettings && <label>موتور پیش‌فرض<select disabled={transcriptionModelSaving || !transcriptionModelSettings.available} value={transcriptionModelSettings.defaultTranscriptionModel} onChange={(event) => void saveTranscriptionModel(event.target.value)}>{transcriptionModelSettings.models.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}</select><small className="hint">{transcriptionModelSettings.models.find((model) => model.id === transcriptionModelSettings.defaultTranscriptionModel)?.description}</small></label>}
       </section>
+      )}
 
+      {isAdmin && (
       <section
-        className={`card ${activeTab === "settings" ? "" : "tab-hidden"}`}
+        className={`card ${activeTab === "ai-settings" ? "" : "tab-hidden"}`}
       >
-        <h2>۱۱. پرامپت‌ها</h2>
+        <h2>پرامپت‌ها</h2>
         <p className="hint">
           این فهرست فقط پرامپت‌های واقعی و در حال استفادهٔ خودِ استودیو است:
           پایه، استخراج خودکار و هر خروجی متنی به‌صورت ماژول جدا؛ همچنین پایه،
@@ -16143,60 +17530,59 @@ function App() {
             پرامپت‌های خبر متنی
           </button>
         </div>
-        {accessState === "owner" && (
-          <div className="prompt-list">
-            {visiblePrompts.map((prompt) => (
-              <article className="prompt-card" key={prompt.id}>
-                <b>{prompt.label}</b>
-                <small>{prompt.nodeName}</small>
-                {prompt.description && <em>{prompt.description}</em>}
-                {editingPromptId === prompt.id ? (
-                  <>
-                    <textarea
-                      value={promptDraft}
-                      onChange={(event) => setPromptDraft(event.target.value)}
-                    />
-                    <div className="choices">
-                      <button
-                        className="selected"
-                        onClick={savePrompt}
-                        type="button"
-                      >
-                        ذخیره نسخهٔ جدید
-                      </button>
-                      <button
-                        onClick={() => setEditingPromptId(undefined)}
-                        type="button"
-                      >
-                        انصراف
-                      </button>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <p>
-                      {prompt.content.slice(0, 260)}
-                      {prompt.content.length > 260 ? "…" : ""}
-                    </p>
+        <div className="prompt-list">
+          {visiblePrompts.map((prompt) => (
+            <article className="prompt-card" key={prompt.id}>
+              <b>{prompt.label}</b>
+              <small>{prompt.nodeName}</small>
+              {prompt.description && <em>{prompt.description}</em>}
+              {editingPromptId === prompt.id ? (
+                <>
+                  <textarea
+                    value={promptDraft}
+                    onChange={(event) => setPromptDraft(event.target.value)}
+                  />
+                  <div className="choices">
                     <button
-                      onClick={() => {
-                        setEditingPromptId(prompt.id);
-                        setPromptDraft(prompt.content);
-                      }}
+                      className="selected"
+                      onClick={savePrompt}
                       type="button"
                     >
-                      ویرایش پرامپت
+                      ذخیره نسخهٔ جدید
                     </button>
-                  </>
-                )}
-              </article>
-            ))}
-            {visiblePrompts.length === 0 && (
-              <p className="hint">پرامپتی در این بخش پیدا نشد.</p>
-            )}
-          </div>
-        )}
+                    <button
+                      onClick={() => setEditingPromptId(undefined)}
+                      type="button"
+                    >
+                      انصراف
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p>
+                    {prompt.content.slice(0, 260)}
+                    {prompt.content.length > 260 ? "…" : ""}
+                  </p>
+                  <button
+                    onClick={() => {
+                      setEditingPromptId(prompt.id);
+                      setPromptDraft(prompt.content);
+                    }}
+                    type="button"
+                  >
+                    ویرایش پرامپت
+                  </button>
+                </>
+              )}
+            </article>
+          ))}
+          {visiblePrompts.length === 0 && (
+            <p className="hint">پرامپتی در این بخش پیدا نشد.</p>
+          )}
+        </div>
       </section>
+      )}
 
       <section
         className={`card production-panel ${activeTab === "create" && designSlides.length <= 1 ? "" : "tab-hidden"}`}
@@ -16895,43 +18281,53 @@ function App() {
         </div>
       )}
       {activeTab !== "engagement" && activeTab !== "news" && activeTab !== "club" && (
-          <nav className="tab-bar" aria-label="ناوبری اصلی">
+          <nav className="tab-bar" aria-label="ناوبری سریع">
             <button
-              className={activeTab === "video" ? "active" : ""}
-              onClick={() => setActiveTab("video")}
+              className={activeTab === "dashboard" ? "active" : ""}
+              onClick={() => navigateToTab("dashboard")}
               type="button"
             >
-              <span>▶</span>ویدیوساز
+              <IconHome />
+              <small>داشبورد</small>
+            </button>
+            <button
+              className={activeTab === "subjects" ? "active" : ""}
+              onClick={() => navigateToTab("subjects")}
+              type="button"
+            >
+              <span className="tab-bar-icon-wrap">
+                <IconSubjects />
+                {subjectsUnreadCount > 0 && (
+                  <span className="tab-mini-badge">
+                    {toPersianDigits(String(subjectsUnreadCount > 9 ? "9+" : subjectsUnreadCount))}
+                  </span>
+                )}
+              </span>
+              <small>سوژه‌ها</small>
             </button>
             <button
               className={activeTab === "editorial" ? "active" : ""}
-              onClick={() => setActiveTab("editorial")}
+              onClick={() => navigateToTab("editorial")}
               type="button"
             >
-              <span>✎</span>ویرایش متن
+              <IconEdit />
+              <small>ویرایش خبر</small>
             </button>
             <button
-              className={
-                activeTab === "create" ? "active create-tab" : "create-tab"
-              }
-              onClick={startNewDesign}
+              className={activeTab === "create" ? "active create-tab" : "create-tab"}
+              onClick={() => navigateToTab("create")}
               type="button"
             >
-              <span>✦</span>ساخت تصویر
-            </button>
-            <button
-              className={activeTab === "publish" ? "active" : ""}
-              onClick={() => setActiveTab("publish")}
-              type="button"
-            >
-              <span>↗</span>انتشار سریع
+              <IconImage />
+              <small>ساخت تصویر</small>
             </button>
             <button
               className={activeTab === "library" ? "active" : ""}
-              onClick={() => setActiveTab("library")}
+              onClick={() => navigateToTab("library")}
               type="button"
             >
-              <span>▣</span>کتابخانه
+              <IconLibrary />
+              <small>کتابخانه</small>
             </button>
           </nav>
         )}

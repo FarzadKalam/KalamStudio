@@ -18,11 +18,24 @@ export type DesignPromptPreview = {
 export type AccessUser = {
   chatId: string;
   status: string;
+  role?: "owner" | "admin" | "member";
   username?: string;
+  displayName?: string;
+  firstName?: string;
+  lastName?: string;
+  avatarUrl?: string;
   requestedAt?: number;
   webUsername?: string;
   webEnabled?: boolean;
   workPhone?: string;
+};
+export type UserProfileSummary = {
+  chatId: string;
+  displayName: string;
+  firstName?: string;
+  lastName?: string;
+  username?: string;
+  avatarUrl?: string;
 };
 export type AccessView = { ownerId: string; users: AccessUser[] };
 export type LibraryProject = {
@@ -78,12 +91,17 @@ export type EngagementRule = {
   cooldownSeconds: number;
   cooldownMinutes?: number;
   useOrganizationContext?: boolean;
-  scope?: { kind: "story"; accountId: string; mediaId: string };
+  scope?: { kind: "story" | "post"; accountId: string; mediaId: string };
 };
 export type EngagementRuleAction = {
     mode: string;
     text: string;
     commentReplyText?: string;
+    dmText?: string;
+    likeComment?: boolean;
+    followButtonTitle?: string;
+    followFailText?: string;
+    followRecheckButtonTitle?: string;
     character?: "none" | "random" | "kamran" | "tara";
     buttons?: Array<{ type?: "postback" | "web_url"; title: string; url?: string; payload?: string }>;
     attachments?: Array<{ attachmentId: string; filename: string; storedFilename?: string; mimeType: string; kind?: "image" | "video" | "audio" | "file"; url?: string }>;
@@ -783,14 +801,33 @@ export async function getClubAiSuggestion(
 
 export async function getAccessSession(telegramInitData: string | undefined) {
   return gatewayForm("/session", telegramInitData, {}) as Promise<
-    { userId: string; access: string } | undefined
+    | {
+        userId: string;
+        access: string;
+        role?: "owner" | "admin" | "member";
+        displayName?: string;
+        firstName?: string;
+        lastName?: string;
+        avatarUrl?: string;
+      }
+    | undefined
   >;
 }
 
 export async function getWebSession() {
   try {
     return (await gatewayForm("/web/session", undefined, {})) as
-      | { userId: string; access: string; username: string; auth: "web" }
+      | {
+          userId: string;
+          access: string;
+          role?: "owner" | "admin" | "member";
+          username: string;
+          auth: "web";
+          displayName?: string;
+          firstName?: string;
+          lastName?: string;
+          avatarUrl?: string;
+        }
       | undefined;
   } catch {
     return undefined;
@@ -807,7 +844,17 @@ export async function loginWeb(
     password,
     remember: String(remember),
   }) as Promise<
-    | { userId: string; access: string; username: string; auth: "web" }
+    | {
+        userId: string;
+        access: string;
+        role?: "owner" | "admin" | "member";
+        username: string;
+        auth: "web";
+        displayName?: string;
+        firstName?: string;
+        lastName?: string;
+        avatarUrl?: string;
+      }
     | undefined
   >;
 }
@@ -828,7 +875,17 @@ export async function verifyWebLoginOtp(
     code,
     remember: String(remember),
   }) as Promise<
-    | { userId: string; access: string; username: string; auth: "sms" }
+    | {
+        userId: string;
+        access: string;
+        role?: "owner" | "admin" | "member";
+        username: string;
+        auth: "sms";
+        displayName?: string;
+        firstName?: string;
+        lastName?: string;
+        avatarUrl?: string;
+      }
     | undefined
   >;
 }
@@ -1003,14 +1060,16 @@ export async function getStudioDraftOutput(
 
 export async function manageAccess(
   telegramInitData: string | undefined,
-  action: "list" | "add" | "approve" | "reject" | "revoke" | "set_contact",
+  action: "list" | "add" | "approve" | "reject" | "revoke" | "set_contact" | "set_role",
   chatId = "",
   workPhone = "",
+  role: "admin" | "member" = "member",
 ) {
   return gatewayForm("/settings/access", telegramInitData, {
     action,
     chatId,
     workPhone,
+    ...(action === "set_role" ? { role } : {}),
   }) as Promise<AccessView | undefined>;
 }
 
@@ -1048,6 +1107,7 @@ export async function createContentProject(
     slides?: ContentSlide[];
     category?: ContentProject["category"];
     source?: Record<string, string>;
+    saveToSubject?: boolean;
   },
 ) {
   return gatewayForm("/content-projects/create", telegramInitData, {
@@ -1162,11 +1222,16 @@ export async function importDesignOutputToContentProject(
   telegramInitData: string | undefined,
   contentProjectId: string,
   designRequestId: string,
+  postToSubject = false,
 ) {
   return gatewayForm(
     "/content-projects/import-design-output",
     telegramInitData,
-    { contentProjectId, designRequestId },
+    {
+      contentProjectId,
+      designRequestId,
+      ...(postToSubject ? { postToSubject: "true" } : {}),
+    },
   ) as Promise<
     | { project: ContentProject; media: ContentMedia; duplicate: boolean }
     | undefined
@@ -2439,4 +2504,207 @@ export async function submitDesignRequest(
     };
     xhr.send(body);
   });
+}
+
+export type NewsroomReactionKey =
+  | "approve"
+  | "needs_edit"
+  | "urgent"
+  | "great"
+  | "cancel";
+
+export type NewsroomAttachment = {
+  mediaId: string;
+  filename: string;
+  mimeType: string;
+  kind: "image" | "video" | "audio" | "file";
+  bytes: number;
+  url: string;
+};
+
+export type NewsroomMessage = {
+  seq: number;
+  id: string;
+  createdAt: number;
+  updatedAt: number;
+  senderKind: string;
+  senderId: string;
+  senderName: string;
+  senderUsername?: string;
+  senderAvatar?: string;
+  sourceKey: string;
+  sourceLabel: string;
+  sourceMeta?: Record<string, unknown>;
+  title?: string;
+  body: string;
+  replyToId?: string;
+  replyTo?: { id: string; seq: number; senderName: string; snippet: string } | null;
+  forwardOrigin?: string;
+  attachments: NewsroomAttachment[];
+  contentProjectId?: string;
+  reactions: Record<
+    NewsroomReactionKey,
+    { count: number; reactedByMe: boolean; users: string[] }
+  >;
+};
+
+export type NewsroomSenderOption = {
+  senderId: string;
+  senderKind: string;
+  senderName: string;
+  senderUsername?: string;
+  senderAvatar?: string;
+  count: number;
+};
+
+export type NewsroomSourceOption = {
+  key: string;
+  label: string;
+  count: number;
+};
+
+export type NewsroomBotChannel = {
+  channel: "telegram" | "rubika";
+  label: string;
+  enabled: boolean;
+  configured: boolean;
+  maskedToken?: string;
+  botUsername?: string;
+  botDisplayName?: string;
+  allowedChats: string[];
+  lastPollAt?: number;
+  lastError?: string;
+  webhookSecret?: string;
+};
+
+export type NewsroomUnreadStatus = {
+  unreadCount: number;
+  lastReadSeq: number;
+  latestSeq: number;
+};
+
+export type NewsroomListResponse = {
+  messages: NewsroomMessage[];
+  hasMore: boolean;
+  unreadCount: number;
+  lastReadSeq: number;
+  latestSeq: number;
+  senders: NewsroomSenderOption[];
+  sources: NewsroomSourceOption[];
+};
+
+export async function manageUserProfile(
+  telegramInitData: string | undefined,
+  action: "get" | "update",
+  options: {
+    chatId?: string;
+    displayName?: string;
+    avatar?: File;
+    removeAvatar?: boolean;
+  } = {},
+) {
+  const endpoint = gatewayUrl("/users/profile");
+  if (!endpoint) return undefined;
+  const body = new FormData();
+  body.append("telegramInitData", telegramInitData ?? "");
+  body.append("action", action);
+  if (options.chatId) body.append("chatId", options.chatId);
+  if (options.displayName !== undefined) body.append("displayName", options.displayName);
+  if (options.removeAvatar) body.append("removeAvatar", "true");
+  if (options.avatar) body.append("avatar", options.avatar, options.avatar.name);
+  const response = await fetch(endpoint, { method: "POST", body, credentials: "same-origin" });
+  if (!response.ok) {
+    const detail = (await response.json().catch(() => ({}))) as { error?: string };
+    throw new Error(detail.error ?? "به‌روزرسانی پروفایل ناموفق بود.");
+  }
+  return response.json() as Promise<{ profile: UserProfileSummary; users: AccessUser[]; ownerId?: string }>;
+}
+
+export async function manageNewsroomMessages(
+  telegramInitData: string | undefined,
+  action: "list",
+  options?: {
+    beforeSeq?: number;
+    sinceSeq?: number;
+    limit?: number;
+    sourceKey?: string;
+    senderId?: string;
+    query?: string;
+    markRead?: boolean;
+  },
+): Promise<NewsroomListResponse | undefined>;
+export async function manageNewsroomMessages(
+  telegramInitData: string | undefined,
+  action: "unread",
+): Promise<NewsroomUnreadStatus | undefined>;
+export async function manageNewsroomMessages(
+  telegramInitData: string | undefined,
+  action: "mark_read",
+  options?: { upToSeq?: number },
+): Promise<NewsroomUnreadStatus | undefined>;
+export async function manageNewsroomMessages(
+  telegramInitData: string | undefined,
+  action: "send",
+  options: {
+    title?: string;
+    body?: string;
+    replyToId?: string;
+    forwardOrigin?: string;
+    files?: File[];
+  },
+): Promise<{ message: NewsroomMessage; duplicate?: boolean } | undefined>;
+export async function manageNewsroomMessages(
+  telegramInitData: string | undefined,
+  action: "react",
+  options: { messageId: string; reaction: NewsroomReactionKey },
+): Promise<{ message: NewsroomMessage } | undefined>;
+export async function manageNewsroomMessages(
+  telegramInitData: string | undefined,
+  action: "delete",
+  options: { messageId: string },
+): Promise<{ deleted: string } | undefined>;
+export async function manageNewsroomMessages(
+  telegramInitData: string | undefined,
+  action: "list" | "unread" | "mark_read" | "send" | "react" | "delete",
+  options: Record<string, unknown> = {},
+) {
+  const endpoint = gatewayUrl("/newsroom/messages");
+  if (!endpoint) return undefined;
+  const body = new FormData();
+  body.append("telegramInitData", telegramInitData ?? "");
+  body.append("action", action);
+  Object.entries(options).forEach(([key, value]) => {
+    if (key === "files" && Array.isArray(value)) {
+      value.forEach((file) => {
+        if (file instanceof File) body.append("media", file, file.name);
+      });
+    } else if (value !== undefined && value !== null) {
+      body.append(key, String(value));
+    }
+  });
+  const response = await fetch(endpoint, { method: "POST", body, credentials: "same-origin" });
+  if (!response.ok) {
+    const detail = (await response.json().catch(() => ({}))) as { error?: string };
+    throw new Error(detail.error ?? "عملیات گروه سوژه خبری ناموفق بود.");
+  }
+  return response.json();
+}
+
+export async function manageNewsroomBots(
+  telegramInitData: string | undefined,
+  action: "list" | "save" | "poll_now" | "delete",
+  options: {
+    channel?: "telegram" | "rubika";
+    token?: string;
+    enabled?: boolean;
+    allowedChats?: string;
+  } = {},
+) {
+  return gatewayForm("/newsroom/bots", telegramInitData, {
+    action,
+    ...(options.channel ? { channel: options.channel } : {}),
+    ...(options.token !== undefined ? { token: options.token } : {}),
+    ...(options.enabled !== undefined ? { enabled: String(options.enabled) } : {}),
+    ...(options.allowedChats !== undefined ? { allowedChats: options.allowedChats } : {}),
+  }) as Promise<{ bots: NewsroomBotChannel[]; bot?: NewsroomBotChannel; results?: unknown[] } | undefined>;
 }

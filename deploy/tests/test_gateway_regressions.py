@@ -80,6 +80,11 @@ class GatewayRegressionTests(unittest.TestCase):
         gateway.ENGAGEMENT_DIR = self.data_dir / "engagement"
         gateway.ENGAGEMENT_MEDIA_DIR = gateway.ENGAGEMENT_DIR / "media"
         gateway.ENGAGEMENT_TAGS_FILE = gateway.ENGAGEMENT_DIR / "tags.json"
+        gateway.ENGAGEMENT_CONFIG_FILE = gateway.ENGAGEMENT_DIR / "config.json"
+        gateway.ENGAGEMENT_INBOX_FILE = gateway.ENGAGEMENT_DIR / "inbox.json"
+        gateway.ENGAGEMENT_RULES_FILE = gateway.ENGAGEMENT_DIR / "rules.json"
+        gateway.ENGAGEMENT_FOLLOW_STATUS_FILE = gateway.ENGAGEMENT_DIR / "follow-status.json"
+        gateway.ENGAGEMENT_FOLLOW_GATES_FILE = gateway.ENGAGEMENT_DIR / "follow-gates.json"
         gateway.ACCESS_FILE = self.data_dir / "access.json"
         gateway.WEB_SESSIONS_FILE = self.data_dir / "web-sessions.json"
         gateway.WEB_LOGIN_ATTEMPTS_FILE = self.data_dir / "web-login-attempts.json"
@@ -600,6 +605,510 @@ class GatewayRegressionTests(unittest.TestCase):
                 "presenterIds": ["unknown-person"],
                 "locationId": "newsroom",
             }))
+
+    def _seed_engagement_account(self) -> dict:
+        config = {
+            "version": 2,
+            "connections": [{"connectionId": "conn-1", "name": "Box", "baseUrl": "https://api.sendbox.chat/api/v1", "apiKey": "secret-key-123456", "active": True}],
+            "accounts": [{"id": "conn-1:acc-1", "remoteAccountId": "acc-1", "connectionId": "conn-1", "username": "kalametaze", "active": True}],
+            "club": {"enabled": False, "mode": "approval"},
+            "showcases": [],
+        }
+        gateway.engagement_save(gateway.ENGAGEMENT_CONFIG_FILE, config)
+        return config
+
+    def test_post_scoped_comment_reply_follow_gate_recheck_and_delivery(self) -> None:
+        config = self._seed_engagement_account()
+        img_id = "rule-00000000-0000-4000-8000-000000000010"
+        img_file = "media-0000000000000010.jpg"
+        target = gateway.engagement_media_cache_path(img_id, img_file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"img")
+        card_img_id = "rule-00000000-0000-4000-8000-000000000011"
+        card_img_file = "media-0000000000000011.png"
+        card_target = gateway.engagement_media_cache_path(card_img_id, card_img_file)
+        card_target.parent.mkdir(parents=True, exist_ok=True)
+        card_target.write_bytes(b"card")
+
+        rule_payload = {
+            "ruleId": "rule-comment-funnel",
+            "name": "قانون کامنت پست با شرط فالو",
+            "enabled": True,
+            "accountIds": ["conn-1:acc-1"],
+            "eventTypes": ["comment"],
+            "scope": {"kind": "post", "accountId": "conn-1:acc-1", "mediaId": "post-99"},
+            "match": {"mode": "contains", "terms": ["ارسال"]},
+            "actions": [
+                {"mode": "comment_reply", "text": "دایرکت رو چک کنید 🌹", "dmText": "", "likeComment": True},
+                {"mode": "follow_gate", "text": ""},
+                {"mode": "auto_reply", "text": "این هم فایل اصلی شما", "attachments": [{"attachmentId": img_id, "filename": "guide.jpg", "storedFilename": img_file, "mimeType": "image/jpeg"}]},
+                {"mode": "showcase", "text": "", "showcaseCards": [{"cardId": "c1", "title": "محصول یک", "subtitle": "توضیح", "image": {"attachmentId": card_img_id, "filename": "c.png", "storedFilename": card_img_file, "mimeType": "image/png"}, "buttons": []}]},
+            ],
+            "priority": 10,
+            "cooldownSeconds": 0,
+        }
+        saved = gateway.engagement_rules(FakeForm({"action": "save", "rule": json.dumps(rule_payload)}), {"id": gateway.OWNER_ID})
+        rule = saved["rules"][0]
+        self.assertEqual(rule["scope"], {"kind": "post", "accountId": "conn-1:acc-1", "mediaId": "post-99"})
+        self.assertEqual(rule["actions"][1]["text"], gateway.DEFAULT_FOLLOW_GATE_PROMPT)
+        self.assertEqual(rule["actions"][1]["followButtonTitle"], gateway.DEFAULT_FOLLOW_GATE_BUTTON)
+
+        other_post_comment = {"eventType": "comment", "accountId": "conn-1:acc-1", "mediaId": "post-other", "text": "ارسال"}
+        self.assertFalse(gateway.engagement_rule_matches(rule, other_post_comment))
+
+        comment_source = {
+            "eventId": "ev-comment-1",
+            "accountId": "conn-1:acc-1",
+            "eventType": "comment",
+            "senderId": "user-1",
+            "senderUsername": "ali",
+            "mediaId": "post-99",
+            "text": "لطفاً ارسال کنید",
+            "receivedAt": int(gateway.time.time()),
+            "status": "new",
+            "raw": {"data": {"id": "cm-777", "media": {"id": "post-99"}, "from": {"id": "user-1"}}},
+        }
+        records = {"ev-comment-1": comment_source}
+        calls: list[tuple[str, dict]] = []
+
+        def fake_box(path: str, method: str = "GET", payload: dict | None = None, connection: dict | None = None) -> dict:
+            calls.append((path, dict(payload or {})))
+            return {"success": True}
+
+        with (
+            mock.patch.object(gateway, "engagement_box_request", side_effect=fake_box),
+            mock.patch.object(gateway, "engagement_schedule_follow_gate_timeout"),
+            mock.patch.object(gateway, "signed_engagement_media_url", side_effect=lambda eid, fn, ttl: f"https://media.example/{eid}/{fn}"),
+        ):
+            gateway.engagement_apply_auto_rules(records, comment_source, config)
+            self.assertEqual([c[0] for c in calls], ["/service/actions/reply_comment", "/service/actions/follow_status"])
+            self.assertEqual(calls[0][1]["message"], "دایرکت رو چک کنید 🌹")
+            self.assertEqual(calls[1][1]["customer_id"], "user-1")
+
+            # Follow status returns not_following -> sends private_reply with Follow button.
+            calls.clear()
+            gateway.engagement_set_follow_status("conn-1:acc-1", "user-1", "not_following")
+            gateway.engagement_resolve_follow_gates_on_status("conn-1:acc-1", "user-1", "not_following", config, records=records)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "/service/actions/private_reply")
+            self.assertEqual(calls[0][1]["comment_id"], "cm-777")
+            self.assertEqual(calls[0][1]["message"], gateway.DEFAULT_FOLLOW_GATE_PROMPT)
+            follow_btn = calls[0][1]["buttons"][0]
+            self.assertEqual(follow_btn["title"], gateway.DEFAULT_FOLLOW_GATE_BUTTON)
+            self.assertTrue(follow_btn["payload"].startswith(gateway.ENGAGEMENT_FOLLOW_CHECK_PREFIX))
+
+            # User taps "فالو دارم ✅", but still not following -> fail text + recheck button via send_message.
+            calls.clear()
+            postback_1 = {
+                "eventId": "ev-pb-1",
+                "accountId": "conn-1:acc-1",
+                "eventType": "messaging_postbacks",
+                "senderId": "user-1",
+                "buttonPayload": follow_btn["payload"],
+                "receivedAt": int(gateway.time.time()),
+                "status": "new",
+            }
+            self.assertTrue(gateway.engagement_handle_gate_postback(records, postback_1, config))
+            self.assertEqual([c[0] for c in calls], ["/service/actions/follow_status"])
+            calls.clear()
+            gateway.engagement_resolve_follow_gates_on_status("conn-1:acc-1", "user-1", "not_following", config, records=records)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "/service/actions/send_message")
+            self.assertEqual(calls[0][1]["message"], gateway.DEFAULT_FOLLOW_GATE_FAIL_TEXT)
+            recheck_btn = calls[0][1]["buttons"][0]
+            self.assertEqual(recheck_btn["title"], gateway.DEFAULT_FOLLOW_GATE_RECHECK_BUTTON)
+
+            # User taps "بررسی مجدد 🔄" after following -> remaining DM + image + showcase are sent.
+            calls.clear()
+            postback_2 = {
+                "eventId": "ev-pb-2",
+                "accountId": "conn-1:acc-1",
+                "eventType": "messaging_postbacks",
+                "senderId": "user-1",
+                "buttonPayload": recheck_btn["payload"],
+                "receivedAt": int(gateway.time.time()),
+                "status": "new",
+            }
+            self.assertTrue(gateway.engagement_handle_gate_postback(records, postback_2, config))
+            calls.clear()
+            gateway.engagement_resolve_follow_gates_on_status("conn-1:acc-1", "user-1", "following", config, records=records)
+            self.assertEqual([c[0] for c in calls], [
+                "/service/actions/send_message",
+                "/service/actions/send_image",
+                "/service/actions/send_generic_template",
+            ])
+            self.assertEqual(calls[0][1]["message"], "این هم فایل اصلی شما")
+            self.assertEqual(len(calls[1][1]["images"]), 1)
+            self.assertEqual(calls[2][1]["elements"][0]["title"], "محصول یک")
+            self.assertEqual(gateway.engagement_load_follow_gates(), [])
+
+    def test_follow_gate_skips_prompt_when_user_already_follows(self) -> None:
+        config = self._seed_engagement_account()
+        gateway.engagement_set_follow_status("conn-1:acc-1", "user-2", "following")
+        rule = {
+            "ruleId": "rule-skip-follow",
+            "name": "شرط فالو هوشمند",
+            "enabled": True,
+            "accountIds": ["conn-1:acc-1"],
+            "eventTypes": ["comment"],
+            "match": {"mode": "contains", "terms": []},
+            "actions": [
+                {"mode": "comment_reply", "text": "ارسال شد", "dmText": "", "likeComment": False},
+                {"mode": "follow_gate", "text": gateway.DEFAULT_FOLLOW_GATE_PROMPT, "followButtonTitle": gateway.DEFAULT_FOLLOW_GATE_BUTTON},
+                {"mode": "auto_reply", "text": "سلام! این محتوای کامل است."},
+            ],
+            "priority": 10,
+            "cooldownSeconds": 0,
+        }
+        gateway.engagement_save(gateway.ENGAGEMENT_RULES_FILE, [rule])
+        comment_source = {
+            "eventId": "ev-comment-2",
+            "accountId": "conn-1:acc-1",
+            "eventType": "comment",
+            "senderId": "user-2",
+            "mediaId": "post-1",
+            "text": "لینک",
+            "receivedAt": int(gateway.time.time()),
+            "status": "new",
+            "raw": {"data": {"id": "cm-888", "media": {"id": "post-1"}, "from": {"id": "user-2"}}},
+        }
+        records = {"ev-comment-2": comment_source}
+        calls: list[tuple[str, dict]] = []
+        with mock.patch.object(gateway, "engagement_box_request", side_effect=lambda p, m="GET", payload=None, c=None: calls.append((p, dict(payload or {}))) or {"success": True}):
+            gateway.engagement_apply_auto_rules(records, comment_source, config)
+        self.assertEqual([c[0] for c in calls], ["/service/actions/reply_comment", "/service/actions/private_reply"])
+        self.assertEqual(calls[0][1]["message"], "ارسال شد")
+        self.assertEqual(calls[1][1]["message"], "سلام! این محتوای کامل است.")
+        self.assertEqual(gateway.engagement_load_follow_gates(), [])
+
+    def test_owner_can_grant_and_revoke_delegated_admin_role(self) -> None:
+        gateway.write_json_atomic(gateway.ACCESS_FILE, {
+            "users": {
+                "111222333": {"status": "active"},
+                "444555666": {"status": "pending"},
+            }
+        })
+        member_req = {"id": "111222333"}
+        owner_req = {"id": gateway.OWNER_ID}
+
+        self.assertEqual(gateway.access_role("111222333"), "member")
+        with self.assertRaises(gateway.ClientError):
+            gateway.manage_prompts(FakeForm({"action": "list"}), member_req)
+        with self.assertRaises(gateway.ClientError):
+            gateway.manage_image_model_settings(FakeForm({"action": "get"}), member_req)
+        with self.assertRaises(gateway.ClientError):
+            gateway.update_access(FakeForm({"action": "set_role", "chatId": "111222333", "role": "admin"}), member_req)
+        with self.assertRaises(gateway.ClientError):
+            gateway.update_access(FakeForm({"action": "set_role", "chatId": "444555666", "role": "admin"}), owner_req)
+
+        with mock.patch.object(gateway, "send_bot_message"):
+            promoted = gateway.update_access(
+                FakeForm({"action": "set_role", "chatId": "111222333", "role": "admin"}),
+                owner_req,
+            )
+        self.assertEqual(gateway.access_role("111222333"), "admin")
+        user_row = next(u for u in promoted["users"] if u["chatId"] == "111222333")
+        self.assertEqual(user_row["role"], "admin")
+
+        with mock.patch.object(gateway, "send_bot_message"):
+            gateway.update_access(
+                FakeForm({"action": "set_role", "chatId": "111222333", "role": "member"}),
+                owner_req,
+            )
+        self.assertEqual(gateway.access_role("111222333"), "member")
+
+    def test_delegated_admin_permissions_and_owner_boundaries(self) -> None:
+        gateway.write_json_atomic(gateway.ACCESS_FILE, {
+            "users": {
+                "111222333": {"status": "active", "role": "admin"},
+                "222333444": {"status": "active", "role": "admin"},
+                "333444555": {"status": "pending"},
+            }
+        })
+        admin_req = {"id": "111222333"}
+        owner_req = {"id": gateway.OWNER_ID}
+
+        # Delegated admin can inspect image models and prompts, and approve a regular user.
+        models = gateway.manage_image_model_settings(FakeForm({"action": "get"}), admin_req)
+        self.assertIn("defaultModel", models)
+        prompts = gateway.manage_prompts(FakeForm({"action": "list"}), admin_req)
+        self.assertIn("prompts", prompts)
+        with mock.patch.object(gateway, "send_bot_message"):
+            approved = gateway.update_access(
+                FakeForm({"action": "approve", "chatId": "333444555"}),
+                admin_req,
+            )
+        self.assertEqual(
+            next(u for u in approved["users"] if u["chatId"] == "333444555")["status"],
+            "active",
+        )
+
+        # Delegated admin cannot modify owner/admin roles, web accounts for admins/owner, AI provider keys, or BoxAPI credentials.
+        for form in (
+            FakeForm({"action": "set_role", "chatId": "333444555", "role": "admin"}),
+            FakeForm({"action": "revoke", "chatId": "222333444"}),
+            FakeForm({"action": "set_contact", "chatId": gateway.OWNER_ID, "workPhone": "09123456789"}),
+        ):
+            with self.assertRaises(gateway.ClientError):
+                gateway.update_access(form, admin_req)
+
+        with self.assertRaises(gateway.ClientError):
+            gateway.update_web_account(
+                FakeForm({"action": "provision", "chatId": "222333444", "username": "sec.admin", "password": "password123"}),
+                admin_req,
+            )
+        with self.assertRaises(gateway.ClientError):
+            gateway.manage_ai_provider_keys(FakeForm({"action": "provider_keys_list", "provider": "avalai"}), admin_req)
+        with self.assertRaises(gateway.ClientError):
+            gateway.engagement_accounts(FakeForm({"action": "save-connection", "name": "test", "apiKey": "1234567890123456"}), admin_req)
+
+        # Revoking a delegated admin clears their admin role safely.
+        with mock.patch.object(gateway, "send_bot_message"):
+            gateway.update_access(FakeForm({"action": "revoke", "chatId": "222333444"}), owner_req)
+        self.assertEqual(gateway.access_role("222333444"), "member")
+
+    def test_newsroom_messenger_send_reply_reactions_filters_and_unread_cursors(self) -> None:
+        gateway.write_json_atomic(gateway.ACCESS_FILE, {
+            "users": {
+                gateway.OWNER_ID: {"status": "owner", "displayName": "سردبیر"},
+                "111222333": {"status": "active", "displayName": "نگار", "username": "negar"},
+                "222333444": {"status": "active", "displayName": "رامین", "username": "ramin"},
+            }
+        })
+        owner_req = {"id": gateway.OWNER_ID}
+        negar_req = {"id": "111222333"}
+        ramin_req = {"id": "222333444"}
+
+        class _MediaItem:
+            name = "media"
+            filename = "photo.jpg"
+            type = "image/jpeg"
+
+            def __init__(self, data: bytes) -> None:
+                self.file = io.BytesIO(data)
+
+        gateway._NEWSROOM_STORE = None
+        gateway._NEWSROOM_STORE_DATA_DIR = None
+        with (
+            mock.patch.object(gateway, "DATA_DIR", self.data_dir),
+            mock.patch.object(gateway, "CONTENT_PROJECT_DIR", self.data_dir / "content-projects"),
+            mock.patch.object(gateway, "N8N_SHARED_SECRET", "test-secret-newsroom"),
+            mock.patch.object(gateway, "sync_media_to_s3", return_value=""),
+            mock.patch.object(gateway, "notify_browser"),
+        ):
+            sent = gateway.manage_newsroom_messages(
+                FakeForm({"action": "send", "title": "خبر فوری", "body": "متن تست تحریریه"}, [_MediaItem(b"jpeg-bytes")]),
+                owner_req,
+            )
+            msg = sent["message"]
+            self.assertEqual(msg["senderName"], "سردبیر")
+            self.assertEqual(msg["sourceKey"], "manual")
+            self.assertEqual(len(msg["attachments"]), 1)
+            self.assertIn("/newsroom/media?", msg["attachments"][0]["url"])
+
+            # Sender has 0 unread for own message; Negar has 1 unread.
+            self.assertEqual(gateway.manage_newsroom_messages(FakeForm({"action": "unread"}), owner_req)["unreadCount"], 0)
+            self.assertEqual(gateway.manage_newsroom_messages(FakeForm({"action": "unread"}), negar_req)["unreadCount"], 1)
+
+            # Negar lists with markRead=true, replies, and reacts.
+            listed = gateway.manage_newsroom_messages(FakeForm({"action": "list", "markRead": "true"}), negar_req)
+            self.assertEqual(listed["unreadCount"], 0)
+            self.assertEqual(len(listed["messages"]), 1)
+
+            reply_res = gateway.manage_newsroom_messages(
+                FakeForm({"action": "send", "body": "در حال پیگیری هستم", "replyToId": msg["id"]}),
+                negar_req,
+            )
+            self.assertEqual(reply_res["message"]["replyTo"]["id"], msg["id"])
+            self.assertEqual(gateway.manage_newsroom_messages(FakeForm({"action": "unread"}), owner_req)["unreadCount"], 1)
+
+            rx1 = gateway.manage_newsroom_messages(FakeForm({"action": "react", "messageId": msg["id"], "reaction": "urgent"}), negar_req)
+            self.assertEqual(rx1["message"]["reactions"]["urgent"]["count"], 1)
+            self.assertTrue(rx1["message"]["reactions"]["urgent"]["reactedByMe"])
+            rx2 = gateway.manage_newsroom_messages(FakeForm({"action": "react", "messageId": msg["id"], "reaction": "urgent"}), negar_req)
+            self.assertEqual(rx2["message"]["reactions"]["urgent"]["count"], 0)
+
+            # Filtering by senderId keeps only Negar's reply.
+            filtered = gateway.manage_newsroom_messages(FakeForm({"action": "list", "senderId": "111222333"}), owner_req)
+            self.assertEqual(len(filtered["messages"]), 1)
+            self.assertEqual(filtered["messages"][0]["id"], reply_res["message"]["id"])
+
+            # Non-author member cannot delete owner's message; owner can delete.
+            with self.assertRaises(gateway.ClientError):
+                gateway.manage_newsroom_messages(FakeForm({"action": "delete", "messageId": msg["id"]}), ramin_req)
+            deleted = gateway.manage_newsroom_messages(FakeForm({"action": "delete", "messageId": msg["id"]}), owner_req)
+            self.assertEqual(deleted["deleted"], msg["id"])
+
+    def test_newsroom_bots_owner_only_and_telegram_rubika_ingestion(self) -> None:
+        gateway.write_json_atomic(gateway.ACCESS_FILE, {
+            "users": {
+                gateway.OWNER_ID: {"status": "owner"},
+                "111222333": {"status": "active", "role": "admin"},
+            }
+        })
+        owner_req = {"id": gateway.OWNER_ID}
+        admin_req = {"id": "111222333"}
+        gateway._NEWSROOM_STORE = None
+        gateway._NEWSROOM_STORE_DATA_DIR = None
+        with (
+            mock.patch.object(gateway, "DATA_DIR", self.data_dir),
+            mock.patch.object(gateway, "N8N_SHARED_SECRET", "test-secret-bots"),
+            mock.patch.object(gateway, "notify_browser"),
+        ):
+            with self.assertRaises(gateway.ClientError):
+                gateway.manage_newsroom_bots(FakeForm({"action": "list"}), admin_req)
+            with self.assertRaises(gateway.ClientError):
+                gateway.manage_newsroom_bots(FakeForm({"action": "save", "channel": "telegram", "token": "123456:ABCDEF_SECRET_TOKEN"}), admin_req)
+
+            store = gateway.newsroom_messenger()
+            with (
+                mock.patch.object(store, "_verify_bot_token", side_effect=[
+                    {"username": "kalam_newsroom_bot", "name": "ربات تحریریه"},
+                    {"username": "kalam_rubika_bot", "name": "ربات روبیکا"},
+                ]),
+                mock.patch.object(store, "poll_channel_once", return_value={"ingested": 0, "error": ""}),
+            ):
+                tg_saved = gateway.manage_newsroom_bots(
+                    FakeForm({"action": "save", "channel": "telegram", "token": "123456:ABCDEF_SECRET_TOKEN", "enabled": "true", "allowedChats": "-100999888"}),
+                    owner_req,
+                )
+                self.assertTrue(tg_saved["bot"]["configured"])
+                self.assertNotIn("ABCDEF_SECRET_TOKEN", json.dumps(tg_saved))
+
+                rk_saved = gateway.manage_newsroom_bots(
+                    FakeForm({"action": "save", "channel": "rubika", "token": "RUBIKA_SECRET_TOKEN_XYZ", "enabled": "true", "allowedChats": "rk-chat-1"}),
+                    owner_req,
+                )
+                self.assertTrue(rk_saved["bot"]["configured"])
+                self.assertNotIn("RUBIKA_SECRET_TOKEN_XYZ", json.dumps(rk_saved))
+
+            # Ingest allowed Telegram group message with forward origin, plus reply & duplicate filtering.
+            first_tg = store.ingest_telegram_update({
+                "update_id": 100,
+                "message": {
+                    "message_id": 501,
+                    "date": 1700000100,
+                    "from": {"id": 8801, "is_bot": False, "first_name": "مهدی", "username": "mahdi"},
+                    "chat": {"id": -100999888, "type": "supergroup", "title": "تحریریه هوشمند کلام تازه"},
+                    "forward_origin": {"type": "channel", "chat": {"title": "کانال استانداری"}},
+                    "text": "خبر رسمی افتتاح پروژه",
+                },
+            }, token="", allowed_chats=["-100999888"])
+            self.assertFalse(first_tg["duplicate"])
+            self.assertEqual(first_tg["message"]["sourceKey"], "telegram")
+            self.assertEqual(first_tg["message"]["forwardOrigin"], "کانال استانداری")
+
+            dup_tg = store.ingest_telegram_update({
+                "update_id": 100,
+                "message": {
+                    "message_id": 501,
+                    "date": 1700000100,
+                    "from": {"id": 8801, "is_bot": False, "first_name": "مهدی"},
+                    "chat": {"id": -100999888, "type": "supergroup", "title": "تحریریه هوشمند کلام تازه"},
+                    "text": "خبر رسمی افتتاح پروژه",
+                },
+            }, token="", allowed_chats=["-100999888"])
+            self.assertTrue(dup_tg["duplicate"])
+
+            # Unauthorized Telegram chat ignored.
+            self.assertIsNone(store.ingest_telegram_update({
+                "message": {
+                    "message_id": 502,
+                    "from": {"id": 8801, "is_bot": False, "first_name": "غریبه"},
+                    "chat": {"id": -100111222, "type": "group", "title": "ناشناس"},
+                    "text": "اسپم",
+                }
+            }, token="", allowed_chats=["-100999888"]))
+
+            # Rubika message ingestion.
+            rk_msg = store.ingest_rubika_update({
+                "type": "ReceiveMessage",
+                "chat_id": "rk-chat-1",
+                "chat_title": "گروه خبری روبیکا",
+                "new_message": {
+                    "message_id": "rk-m-1",
+                    "sender_id": "u-900",
+                    "sender_name": "حسین از روبیکا",
+                    "text": "گزارش مردمی از روبیکا",
+                },
+            }, token="", allowed_chats=["rk-chat-1"])
+            self.assertIsNotNone(rk_msg)
+            self.assertEqual(rk_msg["message"]["sourceKey"], "rubika")
+            self.assertEqual(rk_msg["message"]["sourceLabel"], "روبیکا · گروه خبری روبیکا")
+
+    def test_user_profile_avatar_and_internal_subject_hooks(self) -> None:
+        gateway.write_json_atomic(gateway.ACCESS_FILE, {
+            "users": {
+                gateway.OWNER_ID: {"status": "owner"},
+                "111222333": {"status": "active", "username": "reporter1"},
+                "222333444": {"status": "active", "role": "admin", "displayName": "ادمین دیگر"},
+            }
+        })
+
+        class _AvatarUpload:
+            name = "avatar"
+            filename = "me.png"
+
+            def __init__(self) -> None:
+                self.file = io.BytesIO(b"\x89PNG\r\n\x1a\ntest")
+
+        gateway._NEWSROOM_STORE = None
+        gateway._NEWSROOM_STORE_DATA_DIR = None
+        with (
+            mock.patch.object(gateway, "DATA_DIR", self.data_dir),
+            mock.patch.object(gateway, "AVATAR_DIR", self.data_dir / "avatars"),
+            mock.patch.object(gateway, "CONTENT_PROJECT_DIR", self.data_dir / "content-projects"),
+            mock.patch.object(gateway, "ENGAGEMENT_INBOX_FILE", self.data_dir / "eng-inbox.json"),
+            mock.patch.object(gateway, "ENGAGEMENT_CONFIG_FILE", self.data_dir / "eng-cfg.json"),
+            mock.patch.object(gateway, "N8N_SHARED_SECRET", "test-secret-profile"),
+            mock.patch.object(gateway, "sync_media_to_s3", return_value=""),
+            mock.patch.object(gateway, "notify_browser"),
+        ):
+            # Member updates own name + avatar cleanly.
+            updated = gateway.manage_user_profile(
+                FakeForm({"action": "update", "displayName": "فاطمه رضایی"}, [_AvatarUpload()]),
+                {"id": "111222333"},
+            )
+            self.assertEqual(updated["profile"]["displayName"], "فاطمه رضایی")
+            self.assertIn("/users/avatar?", updated["profile"]["avatarUrl"])
+
+            # Delegated admin cannot hijack another admin's profile.
+            with self.assertRaises(gateway.ClientError):
+                gateway.manage_user_profile(
+                    FakeForm({"action": "update", "chatId": gateway.OWNER_ID, "displayName": "هک"}),
+                    {"id": "222333444"},
+                )
+
+            # NewsSeeker + Instagram internal hooks auto-post into Newsroom Messenger.
+            gateway.create_content_project(FakeForm({
+                "project": json.dumps({
+                    "brand": "kalametaze",
+                    "rawText": "متن خبر از جستجوگر",
+                    "saveToSubject": True,
+                    "source": {"kind": "news_seeker", "publisher": "ایرنا", "url": "https://irna.ir/1"},
+                    "article": {"title": "تیتر جستجوگر", "body": "متن خبر"},
+                })
+            }), {"id": "111222333"})
+
+            gateway.write_json_atomic(gateway.ENGAGEMENT_CONFIG_FILE, {"accounts": [{"id": "conn1:acc1", "username": "kalametaze"}]})
+            gateway.write_json_atomic(gateway.ENGAGEMENT_INBOX_FILE, [{
+                "eventId": "ev-dm-1",
+                "accountId": "conn1:acc1",
+                "eventType": "messaging",
+                "senderId": "ig-u-1",
+                "senderUsername": "citizen_user",
+                "text": "یک گزارش مردمی داریم",
+                "receivedAt": 1700000200,
+                "status": "new",
+            }])
+            gateway.archive_engagement_content(FakeForm({"eventId": "ev-dm-1", "category": "citizen"}), {"id": "111222333"})
+
+            listed = gateway.manage_newsroom_messages(FakeForm({"action": "list"}), {"id": gateway.OWNER_ID})
+            sources = {m["sourceKey"]: m for m in listed["messages"]}
+            self.assertIn("news_seeker", sources)
+            self.assertIn("instagram_dm", sources)
+            self.assertIn("@kalametaze", sources["instagram_dm"]["sourceLabel"])
+            self.assertEqual(sources["news_seeker"]["senderName"], "فاطمه رضایی")
 
 
 if __name__ == "__main__":

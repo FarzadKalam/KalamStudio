@@ -79,6 +79,9 @@ TARS_API_KEY = os.environ.get("KALAM_TARS_API_KEY", "")
 _AI_SPEC = importlib.util.spec_from_file_location("kalam_ai_providers", Path(__file__).with_name("kalam-ai-providers.py"))
 _AI_PROVIDERS = importlib.util.module_from_spec(_AI_SPEC)
 _AI_SPEC.loader.exec_module(_AI_PROVIDERS)
+_NEWSROOM_SPEC = importlib.util.spec_from_file_location("kalam_newsroom_messenger", Path(__file__).with_name("kalam-newsroom-messenger.py"))
+_NEWSROOM_MESSENGER = importlib.util.module_from_spec(_NEWSROOM_SPEC)
+_NEWSROOM_SPEC.loader.exec_module(_NEWSROOM_MESSENGER)
 # All speech providers are reached through the existing AvalAI account.  It
 # exposes an OpenAI-compatible audio endpoint while keeping a single key and
 # billing surface for the studio.
@@ -119,6 +122,7 @@ ENGAGEMENT_MEDIA_LOCAL_TTL_SECONDS = max(5 * 60, int(os.getenv("KALAM_ENGAGEMENT
 S3_LOCAL_MEDIA_TTL_SECONDS = max(24 * 60 * 60, int(os.getenv("KALAM_S3_LOCAL_MEDIA_TTL_SECONDS", str(7 * 24 * 60 * 60))))
 S3_LOCAL_MEDIA_PRUNE_INTERVAL_SECONDS = max(10 * 60, int(os.getenv("KALAM_S3_LOCAL_MEDIA_PRUNE_INTERVAL_SECONDS", str(60 * 60))))
 ACCESS_FILE = DATA_DIR / "access.json"
+AVATAR_DIR = DATA_DIR / "avatars"
 MARKET_SNAPSHOT_FILE = DATA_DIR / "market-snapshots.json"
 CALENDAR_EVENTS_CACHE_FILE = DATA_DIR / "cache" / "persian-calendar-events.json"
 WEB_SESSIONS_FILE = DATA_DIR / "web-sessions.json"
@@ -149,6 +153,15 @@ ENGAGEMENT_INBOX_FILE = ENGAGEMENT_DIR / "inbox.json"
 ENGAGEMENT_INBOX_MAX_EVENTS = max(5000, int(os.getenv("KALAM_ENGAGEMENT_MAX_EVENTS", "20000")))
 ENGAGEMENT_POST_CACHE_FILE = ENGAGEMENT_DIR / "post-previews.json"
 ENGAGEMENT_RULES_FILE = ENGAGEMENT_DIR / "rules.json"
+ENGAGEMENT_FOLLOW_STATUS_FILE = ENGAGEMENT_DIR / "follow-status.json"
+ENGAGEMENT_FOLLOW_GATES_FILE = ENGAGEMENT_DIR / "follow-gates.json"
+_ENGAGEMENT_FOLLOW_LOCK = threading.Lock()
+ENGAGEMENT_FOLLOW_CHECK_PREFIX = "kalam_follow_check:"
+ENGAGEMENT_CONTINUE_DM_PREFIX = "kalam_continue_dm:"
+DEFAULT_FOLLOW_GATE_PROMPT = "برای مشاهده کامل این محتوا، لازمه پیج کلام تازه رو فالو داشته باشین 🙏"
+DEFAULT_FOLLOW_GATE_BUTTON = "فالو دارم ✅"
+DEFAULT_FOLLOW_GATE_FAIL_TEXT = "هنوز فالو شما ثبت نشده است 🙏 لطفاً ابتدا پیج ما را فالو کنید و سپس دکمهٔ زیر را بزنید."
+DEFAULT_FOLLOW_GATE_RECHECK_BUTTON = "بررسی مجدد 🔄"
 ENGAGEMENT_TAGS_FILE = ENGAGEMENT_DIR / "tags.json"
 ENGAGEMENT_CLUB_LINKS_FILE = ENGAGEMENT_DIR / "club-links.json"
 ENGAGEMENT_KNOWLEDGE_FILE = ENGAGEMENT_DIR / "knowledge.json"
@@ -1681,7 +1694,7 @@ def image_model_settings() -> dict:
 
 
 def manage_image_model_settings(form: cgi.FieldStorage, requester: dict) -> dict:
-    require_owner(requester)
+    require_admin(requester)
     action = form.getfirst("action", "get")
     if action == "get":
         return image_model_settings()
@@ -1769,7 +1782,7 @@ def manage_text_model_settings(form: cgi.FieldStorage, requester: dict) -> dict:
     if form.getfirst("action", "get") == "voice_get":
         return voice_model_settings()
     if form.getfirst("action", "get") == "voice_save":
-        require_owner(requester)
+        require_admin(requester)
         selected_engine = form.getfirst("defaultVoiceEngine", "").strip()
         selected_voice = form.getfirst("defaultVoice", "").strip()
         if selected_engine not in VOICE_ENGINES:
@@ -1785,7 +1798,7 @@ def manage_text_model_settings(form: cgi.FieldStorage, requester: dict) -> dict:
     if form.getfirst("action", "get") == "transcription_get":
         return transcription_model_settings()
     if form.getfirst("action", "get") == "transcription_save":
-        require_owner(requester)
+        require_admin(requester)
         selected_model = form.getfirst("defaultTranscriptionModel", "").strip()
         if selected_model not in TRANSCRIPTION_MODELS:
             raise ClientError("مدل پیش‌فرض تبدیل صوت به متن معتبر نیست.")
@@ -1794,7 +1807,7 @@ def manage_text_model_settings(form: cgi.FieldStorage, requester: dict) -> dict:
             "updatedAt": int(time.time()), "updatedBy": str(requester["id"]),
         })
         return transcription_model_settings()
-    require_owner(requester)
+    require_admin(requester)
     action = form.getfirst("action", "get")
     if action == "get":
         return text_model_settings()
@@ -2080,25 +2093,243 @@ def access_status(user_id: str) -> str:
     return load_access().get("users", {}).get(user_id, {}).get("status", "none")
 
 
+def access_role(user_id: str) -> str:
+    if user_id == OWNER_ID:
+        return "owner"
+    details = load_access().get("users", {}).get(user_id, {})
+    if details.get("status") != "active":
+        return "member"
+    return "admin" if details.get("role") == "admin" else "member"
+
+
+def signed_avatar_url(user_id: str, filename: str, ttl_seconds: int = 12 * 60 * 60) -> str:
+    if not user_id or not filename or not N8N_SHARED_SECRET:
+        return ""
+    expires = int(time.time()) + ttl_seconds
+    message = f"avatar:{user_id}:{filename}:{expires}".encode("utf-8")
+    signature = hmac.new(N8N_SHARED_SECRET.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return f"{PUBLIC_GATEWAY_URL}/users/avatar?" + urllib.parse.urlencode({"user": user_id, "file": filename, "expires": expires, "signature": signature})
+
+
+def avatar_file_path(user_id: str, filename: str) -> Path:
+    if not re.fullmatch(r"\d{3,20}", str(user_id)):
+        raise ClientError("شناسهٔ کاربر معتبر نیست.")
+    clean = Path(str(filename)).name
+    if clean != filename or ".." in clean:
+        raise ClientError("نام فایل آواتار معتبر نیست.")
+    target = (AVATAR_DIR / user_id / clean).resolve()
+    target.relative_to(AVATAR_DIR.resolve())
+    return target
+
+
+def user_profile_summary(user_id: str, details: dict | None = None) -> dict:
+    uid = str(user_id)
+    if details is None:
+        details = load_access().get("users", {}).get(uid, {})
+    first_name = str(details.get("firstName") or "").strip()
+    last_name = str(details.get("lastName") or "").strip()
+    full_name = " ".join(part for part in (first_name, last_name) if part).strip()
+    username = str(details.get("username") or "").strip()
+    web_username = str((details.get("web") or {}).get("username") or "").strip()
+    custom_name = str(details.get("displayName") or "").strip()
+    display_name = custom_name or full_name or (f"@{username}" if username else "") or web_username or ("مدیر اصلی" if uid == OWNER_ID else f"کاربر {uid}")
+    avatar_file = str(details.get("avatarFilename") or "").strip()
+    telegram_photo = str(details.get("telegramPhotoUrl") or "").strip()
+    avatar_url = ""
+    if avatar_file:
+        try:
+            target = avatar_file_path(uid, avatar_file)
+            if target.is_file() or restore_media_from_s3(target):
+                avatar_url = signed_avatar_url(uid, avatar_file)
+        except ClientError:
+            avatar_url = ""
+    if not avatar_url and telegram_photo.startswith("https://"):
+        avatar_url = telegram_photo
+    return {
+        "chatId": uid,
+        "displayName": display_name[:120],
+        "firstName": first_name[:80],
+        "lastName": last_name[:80],
+        "username": username or web_username,
+        "avatarUrl": avatar_url,
+    }
+
+
+def sync_telegram_profile(user: dict) -> None:
+    uid = str(user.get("id") or "")
+    if not uid:
+        return
+    access = load_access()
+    users = access.setdefault("users", {})
+    existing = dict(users.get(uid, {}))
+    changed = False
+    if uid == OWNER_ID and existing.get("status") != "owner":
+        existing["status"] = "owner"
+        changed = True
+    for src_key, dst_key in (("first_name", "firstName"), ("last_name", "lastName"), ("username", "username"), ("photo_url", "telegramPhotoUrl")):
+        val = str(user.get(src_key) or "").strip()
+        if src_key == "photo_url" and val and not val.startswith("https://"):
+            val = ""
+        if val and existing.get(dst_key) != val:
+            existing[dst_key] = val[:400 if dst_key == "telegramPhotoUrl" else 120]
+            changed = True
+    if not existing.get("displayName"):
+        full = " ".join(p for p in (str(user.get("first_name") or "").strip(), str(user.get("last_name") or "").strip()) if p)
+        if full:
+            existing["displayName"] = full[:120]
+            changed = True
+    if changed:
+        users[uid] = existing
+        save_access(access)
+
+
+def manage_user_profile(form: cgi.FieldStorage, requester: dict) -> dict:
+    require_active_admin(requester)
+    requester_id = str(requester["id"])
+    action = form.getfirst("action", "get").strip()
+    if action == "get":
+        view = access_view(access_role(requester_id) in {"owner", "admin"})
+        return {"profile": user_profile_summary(requester_id), "users": view["users"], "ownerId": OWNER_ID}
+    if action != "update":
+        raise ClientError("دستور پروفایل کاربر معتبر نیست.")
+    target_id = form.getfirst("chatId", "").strip() or requester_id
+    if target_id != requester_id:
+        require_admin(requester)
+        if requester_id != OWNER_ID and (target_id == OWNER_ID or access_role(target_id) == "admin"):
+            raise ClientError("تنها مدیر اصلی می‌تواند پروفایل مالک یا ادمین‌ها را تغییر دهد.", HTTPStatus.FORBIDDEN)
+    if not re.fullmatch(r"\d{3,20}", target_id):
+        raise ClientError("شناسهٔ کاربر معتبر نیست.")
+    access = load_access()
+    users = access.setdefault("users", {})
+    record = dict(users.get(target_id, {}))
+    if target_id == OWNER_ID and not record.get("status"):
+        record["status"] = "owner"
+    if record.get("status") not in {"active", "owner"}:
+        raise ClientError("فقط کاربران فعال پروفایل دارند.", HTTPStatus.CONFLICT)
+
+    display_name = form.getfirst("displayName", None)
+    if display_name is not None:
+        clean_name = str(display_name).replace("\x00", "").strip()[:80]
+        if not clean_name:
+            raise ClientError("نام نمایشی نمی‌تواند خالی باشد.")
+        record["displayName"] = clean_name
+
+    if form.getfirst("removeAvatar", "") == "true":
+        record.pop("avatarFilename", None)
+
+    upload = next((item for item in (form.list or []) if getattr(item, "name", "") == "avatar" and getattr(item, "filename", "")), None)
+    if upload is not None:
+        orig = Path(str(upload.filename)).name
+        suffix = Path(orig).suffix.lower().lstrip(".")
+        if suffix not in ALLOWED_EXTENSIONS:
+            raise ClientError("فرمت آواتار باید JPG، PNG یا WebP باشد.")
+        raw = upload.file.read(5 * 1024 * 1024 + 1)
+        if not raw or len(raw) > 5 * 1024 * 1024:
+            raise ClientError("حجم تصویر آواتار باید بین ۱ بایت تا ۵ مگابایت باشد.")
+        stored_name = f"avatar-{uuid.uuid4().hex[:12]}.{suffix}"
+        target = avatar_file_path(target_id, stored_name)
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
+        target.write_bytes(raw)
+        os.chmod(target, 0o640)
+        sync_media_to_s3(target)
+        record["avatarFilename"] = stored_name
+
+    record["profileUpdatedAt"] = int(time.time())
+    users[target_id] = record
+    save_access(access)
+    view = access_view(access_role(requester_id) in {"owner", "admin"})
+    return {"profile": user_profile_summary(target_id, record), "users": view["users"]}
+
+
+def signed_newsroom_media_url(message_id: str, stored_filename: str, ttl_seconds: int = 12 * 60 * 60) -> str:
+    if not message_id or not stored_filename or not N8N_SHARED_SECRET:
+        return ""
+    expires = int(time.time()) + ttl_seconds
+    message = f"newsroom:{message_id}:{stored_filename}:{expires}".encode("utf-8")
+    signature = hmac.new(N8N_SHARED_SECRET.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return f"{PUBLIC_GATEWAY_URL}/newsroom/media?" + urllib.parse.urlencode({"msg": message_id, "file": stored_filename, "expires": expires, "signature": signature})
+
+
+_NEWSROOM_STORE = None
+_NEWSROOM_STORE_DATA_DIR: Path | None = None
+
+
+def newsroom_messenger():
+    global _NEWSROOM_STORE, _NEWSROOM_STORE_DATA_DIR
+    if _NEWSROOM_STORE is None or _NEWSROOM_STORE_DATA_DIR != DATA_DIR:
+        def _notify_new(msg: dict) -> None:
+            sender_id = str(msg.get("senderId") or "")
+            recipients = active_access_user_ids() - ({sender_id} if msg.get("senderKind") == "studio_user" else set())
+            if recipients:
+                title = f"سوژه جدید · {msg.get('sourceLabel') or 'گروه سوژه خبری'}"
+                snippet = str(msg.get("title") or msg.get("body") or "پیام و رسانهٔ تازه").strip()[:140]
+                notify_browser("newsSubject", title, snippet, "?tab=subjects", recipients)
+
+        _NEWSROOM_STORE = _NEWSROOM_MESSENGER.NewsroomMessengerStore(
+            DATA_DIR,
+            sign_media_url=signed_newsroom_media_url,
+            resolve_user_profile=lambda uid: user_profile_summary(uid),
+            sync_media=sync_media_to_s3,
+            restore_media=restore_media_from_s3,
+            on_new_message=_notify_new,
+        )
+        _NEWSROOM_STORE_DATA_DIR = DATA_DIR
+    return _NEWSROOM_STORE
+
+
+def _seed_newsroom_once() -> None:
+    store = newsroom_messenger()
+    if getattr(store, "_seeded", False) or not CONTENT_PROJECT_DIR.exists():
+        return
+    records = []
+    for item in CONTENT_PROJECT_DIR.iterdir():
+        pj = item / "project.json"
+        if not pj.is_file():
+            continue
+        try:
+            rec = json.loads(pj.read_text(encoding="utf-8"))
+            kind = str((rec.get("source") or {}).get("kind") or "")
+            if kind in {"instagram", "club", "news_seeker", "manual", "ai_editor", "editorial"}:
+                records.append(rec)
+        except Exception:
+            continue
+    store.seed_from_content_projects_if_empty(records)
+
+
 def register_access_request(user: dict) -> str:
     user_id = str(user["id"])
     if user_id == OWNER_ID:
+        sync_telegram_profile(user)
         return "owner"
     access = load_access()
     users = access.setdefault("users", {})
     existing = users.get(user_id, {})
     status = existing.get("status", "none")
     if status == "none":
-        users[user_id] = {"status": "pending", "username": user.get("username", ""), "requestedAt": int(time.time())}
+        users[user_id] = {
+            "status": "pending",
+            "username": user.get("username", ""),
+            "firstName": str(user.get("first_name") or "")[:80],
+            "lastName": str(user.get("last_name") or "")[:80],
+            "telegramPhotoUrl": str(user.get("photo_url") or "")[:400],
+            "displayName": " ".join(p for p in (str(user.get("first_name") or "").strip(), str(user.get("last_name") or "").strip()) if p)[:120],
+            "requestedAt": int(time.time()),
+        }
         save_access(access)
         send_bot_message(OWNER_ID, f"درخواست دسترسی جدید به استودیو طراحی\nChat ID: {user_id}\nنام کاربری: @{user.get('username') or 'ندارد'}")
         return "pending"
+    sync_telegram_profile(user)
     return status
 
 
 def require_owner(user: dict) -> None:
     if str(user["id"]) != OWNER_ID:
-        raise ClientError("تنها مدیر اصلی می‌تواند دسترسی‌ها را مدیریت کند.", HTTPStatus.FORBIDDEN)
+        raise ClientError("تنها مدیر اصلی می‌تواند این بخش را مدیریت کند.", HTTPStatus.FORBIDDEN)
+
+
+def require_admin(user: dict) -> None:
+    if access_role(str(user["id"])) not in {"owner", "admin"}:
+        raise ClientError("این بخش فقط برای مدیر اصلی یا ادمین مجاز در دسترس است.", HTTPStatus.FORBIDDEN)
 
 
 def require_active_admin(user: dict) -> None:
@@ -3762,6 +3993,40 @@ def create_content_project(form: cgi.FieldStorage, user: dict) -> dict:
     }
     content_revision(record, user, "created", "پروژهٔ محتوا ایجاد شد.")
     save_content_project(record)
+    if payload.get("saveToSubject"):
+        kind = str(source.get("kind") or "manual")
+        mapped_source = {
+            "news_seeker": "news_seeker",
+            "ai_editor": "editorial",
+            "editorial": "editorial",
+        }.get(kind, "manual")
+        publisher = str(source.get("publisher") or "").strip()
+        src_url = str(source.get("url") or "").strip()
+        if mapped_source == "news_seeker":
+            src_label = f"جستجوگر خبر · {publisher}" if publisher else "جستجوگر خبر"
+        elif mapped_source == "editorial":
+            src_label = "ویرایشگر متن AI"
+        else:
+            src_label = str(source.get("label") or "ارسال دستی تحریریه")
+        prof = user_profile_summary(str(user["id"]))
+        body_text = str(article.get("body") or raw_text or "").strip()
+        if src_url and src_url not in body_text:
+            body_text = f"{body_text}\n\n{src_url}".strip()
+        newsroom_messenger().post_message(
+            sender_kind="studio_user",
+            sender_id=str(user["id"]),
+            sender_name=prof["displayName"],
+            sender_username=prof["username"],
+            sender_avatar=prof["avatarUrl"],
+            source_key=mapped_source,
+            source_label=src_label,
+            source_meta={"url": src_url, "publisher": publisher, "category": category},
+            title=str(article.get("title") or "").strip(),
+            body=body_text,
+            forward_origin=publisher or (str(source.get("label") or "") if mapped_source != "manual" else ""),
+            content_project_id=requested_id,
+            external_dedup_key=f"project:{requested_id}",
+        )
     notify_browser("newsSubject", "سوژهٔ خبری جدید", str(article.get("title") or "محتوای تازه"), "?tab=subjects", active_access_user_ids() - {str(user["id"])})
     return {"project": content_project_view(record, True), "duplicate": False}
 
@@ -3772,7 +4037,7 @@ def update_content_project(form: cgi.FieldStorage, user: dict) -> dict:
     patch = parse_form_json(form, "changes", {})
     if not isinstance(patch, dict):
         raise ClientError("تغییرات پروژهٔ محتوا معتبر نیست.")
-    invalid = set(patch) - {"brand", "rawText", "article", "slides", "state", "category", "note"}
+    invalid = set(patch) - {"brand", "rawText", "article", "slides", "state", "category", "note", "saveToSubject"}
     if invalid:
         raise ClientError("یکی از تغییرات پروژهٔ محتوا معتبر نیست.")
     if str(record.get("state", "draft")) in {"published", "cancelled"} and set(patch).intersection({"brand", "rawText", "article", "slides", "category"}):
@@ -3824,6 +4089,24 @@ def update_content_project(form: cgi.FieldStorage, user: dict) -> dict:
     if changed:
         content_revision(record, user, "manual_update", "ویرایش دستی پروژهٔ محتوا ذخیره شد.")
         save_content_project(record)
+    if patch.get("saveToSubject"):
+        article = record.get("article") or {}
+        src = record.get("source") or {}
+        kind = str(src.get("kind") or "editorial")
+        mapped_source = "news_seeker" if kind == "news_seeker" else "editorial"
+        prof = user_profile_summary(str(user["id"]))
+        newsroom_messenger().post_message(
+            sender_kind="studio_user",
+            sender_id=str(user["id"]),
+            sender_name=prof["displayName"],
+            sender_username=prof["username"],
+            sender_avatar=prof["avatarUrl"],
+            source_key=mapped_source,
+            source_label="ویرایشگر متن AI" if mapped_source == "editorial" else "جستجوگر خبر",
+            title=str(article.get("title") or "").strip(),
+            body=str(article.get("body") or record.get("rawText") or "").strip(),
+            content_project_id=content_project_id,
+        )
     return {"project": content_project_view(record, True), "changed": changed}
 
 
@@ -3886,6 +4169,34 @@ def archive_engagement_content(form: cgi.FieldStorage, user: dict) -> dict:
             try:
                 project = json.loads((record / "project.json").read_text(encoding="utf-8"))
                 if project.get("source", {}).get("engagementEventId") == event_ids[0]:
+                    # Ensure legacy archives also exist in the live newsroom messenger stream.
+                    try:
+                        src_item = sources[0]
+                        is_comment = str(src_item.get("eventType") or "") == "comment" or "comment" in str(src_item.get("eventType") or "")
+                        prof = user_profile_summary(str(user["id"]))
+                        ig_cfg = engagement_load(ENGAGEMENT_CONFIG_FILE, {})
+                        accounts = ig_cfg.get("accounts", []) if isinstance(ig_cfg, dict) else []
+                        acct = next((a for a in accounts if isinstance(a, dict) and str(a.get("id") or "") == str(src_item.get("accountId") or "")), None)
+                        page_handle = str((acct or {}).get("username") or "").strip().lstrip("@")
+                        src_label = f"{'کامنت اینستاگرام' if is_comment else 'دایرکت اینستاگرام'}" + (f" (@{page_handle})" if page_handle else "")
+                        newsroom_messenger().post_message(
+                            sender_kind="studio_user",
+                            sender_id=str(user["id"]),
+                            sender_name=prof["displayName"],
+                            sender_username=prof["username"],
+                            sender_avatar=prof["avatarUrl"],
+                            source_key="instagram_comment" if is_comment else "instagram_dm",
+                            source_label=src_label,
+                            source_meta={"account": page_handle, "senderUsername": str(src_item.get("senderUsername") or "")},
+                            title=str(project.get("article", {}).get("title") or ""),
+                            body=str(project.get("rawText") or ""),
+                            forward_origin=str(src_item.get("senderUsername") or src_item.get("senderName") or ""),
+                            content_project_id=str(project.get("contentProjectId") or ""),
+                            external_dedup_key=f"ig-archive:{event_ids[0]}",
+                            notify=False,
+                        )
+                    except Exception:
+                        pass
                     return {"project": content_project_view(project, True), "duplicate": True}
             except (OSError, UnicodeError, json.JSONDecodeError):
                 continue
@@ -3903,8 +4214,69 @@ def archive_engagement_content(form: cgi.FieldStorage, user: dict) -> dict:
         "article": {field: "" for field in ARTICLE_FIELDS}, "slides": [], "media": [], "designProjects": [], "publicationRequests": [], "revisions": [], "audit": [], "notes": [],
     }
     record["article"].update({"title": title, "body": raw_text, "caption": raw_text, "source": "پیام اینستاگرام"})
+    destination = content_media_directory(project_id)
+    destination.mkdir(parents=True, exist_ok=True, mode=0o750)
+    store = newsroom_messenger()
+    messenger_id = str(uuid.uuid4())
+    messenger_attachments: list[dict] = []
+    for src_item in sources:
+        src_ev = str(src_item.get("eventId") or "")
+        for cache_key in ("mediaCache", "mediaThumbnailCache"):
+            fname = str(src_item.get(cache_key) or "")
+            if not src_ev or not fname:
+                continue
+            try:
+                cached = engagement_media_cache_path(src_ev, fname)
+                if not cached.is_file() and not restore_media_from_s3(cached):
+                    continue
+                suffix = cached.suffix.lower().lstrip(".")
+                if suffix not in CONTENT_MEDIA_EXTENSIONS:
+                    continue
+                media_id = str(uuid.uuid4())
+                stored_name = f"{media_id}.{suffix}"
+                target = destination / stored_name
+                shutil.copyfile(cached, target)
+                os.chmod(target, 0o640)
+                kind = "video" if suffix in {"mp4", "mov", "m4v", "webm"} else ("audio" if suffix in {"mp3", "m4a", "wav", "ogg", "aac", "flac", "opus"} else "image")
+                record["media"].append({
+                    "mediaId": media_id, "filename": fname, "storedFilename": stored_name,
+                    "mimeType": s3_media_content_type(target), "bytes": target.stat().st_size,
+                    "kind": kind, "origin": "instagram", "s3Key": sync_media_to_s3(target), "createdAt": int(time.time()),
+                })
+                copied_att = store.copy_local_file(messenger_id, cached, fname, mime_type=s3_media_content_type(target))
+                if copied_att:
+                    messenger_attachments.append(copied_att)
+                break
+            except (OSError, ValueError):
+                continue
     content_revision(record, user, "archived_engagement", "تعامل اینستاگرام به سوژهٔ خبری افزوده شد.")
     save_content_project(record)
+    ig_cfg = engagement_load(ENGAGEMENT_CONFIG_FILE, {})
+    accounts = ig_cfg.get("accounts", []) if isinstance(ig_cfg, dict) else []
+    acct = next((a for a in accounts if isinstance(a, dict) and (str(a.get("id") or "") == str(sources[0].get("accountId") or "") or str(a.get("remoteAccountId") or "") == str(sources[0].get("accountId") or "").rsplit(":", 1)[-1])), None)
+    page_handle = str((acct or {}).get("username") or "").strip().lstrip("@")
+    has_comment = any("comment" in str(item.get("eventType") or "") for item in sources)
+    src_key = "instagram_comment" if has_comment else "instagram_dm"
+    src_label = ("کامنت اینستاگرام" if has_comment else "دایرکت اینستاگرام") + (f" (@{page_handle})" if page_handle else "")
+    prof = user_profile_summary(str(user["id"]))
+    sender_hint = str(sources[0].get("senderUsername") or sources[0].get("senderName") or "").strip()
+    store.post_message(
+        message_id=messenger_id,
+        sender_kind="studio_user",
+        sender_id=str(user["id"]),
+        sender_name=prof["displayName"],
+        sender_username=prof["username"],
+        sender_avatar=prof["avatarUrl"],
+        source_key=src_key,
+        source_label=src_label,
+        source_meta={"account": page_handle, "eventIds": event_ids, "senderUsername": sender_hint},
+        title=title,
+        body=raw_text,
+        forward_origin=f"@{sender_hint.lstrip('@')}" if sender_hint else "",
+        attachments=messenger_attachments,
+        content_project_id=project_id,
+        external_dedup_key=f"ig-archive:{','.join(sorted(event_ids))}" if len(event_ids) == 1 else None,
+    )
     notify_browser("newsSubject", "سوژهٔ خبری جدید", title or "تعامل اینستاگرام", "?tab=subjects")
     return {"project": content_project_view(record, True), "duplicate": False}
 
@@ -3993,6 +4365,35 @@ def archive_club_content(form: cgi.FieldStorage, user: dict) -> dict:
                 continue
     content_revision(record, user, "archived_club", "انتخاب‌های باشگاه مخاطبان به سوژهٔ خبری افزوده شد.")
     save_content_project(record)
+    try:
+        store = newsroom_messenger()
+        messenger_id = str(uuid.uuid4())
+        messenger_attachments: list[dict] = []
+        for m in record.get("media", []):
+            src_path = destination / str(m.get("storedFilename") or "")
+            copied = store.copy_local_file(messenger_id, src_path, str(m.get("filename") or "file"), mime_type=str(m.get("mimeType") or ""))
+            if copied:
+                messenger_attachments.append(copied)
+        prof = user_profile_summary(str(user["id"]))
+        member_label = str(source.get("member") or "").strip()
+        store.post_message(
+            message_id=messenger_id,
+            sender_kind="studio_user",
+            sender_id=str(user["id"]),
+            sender_name=prof["displayName"],
+            sender_username=prof["username"],
+            sender_avatar=prof["avatarUrl"],
+            source_key="club",
+            source_label="باشگاه مخاطبان",
+            source_meta={"member": member_label, "clubMessageIds": [str(v) for v in message_ids], "clubSubmissionIds": [str(v) for v in submission_ids]},
+            title=title,
+            body=raw_text,
+            forward_origin=member_label,
+            attachments=messenger_attachments,
+            content_project_id=project_id,
+        )
+    except Exception:
+        pass
     notify_browser("newsSubject", "سوژهٔ خبری جدید", title or "محتوای باشگاه مخاطبان", "?tab=subjects")
     return {"project": content_project_view(record, True), "mediaCount": len(record["media"])}
 
@@ -4062,6 +4463,30 @@ def import_design_output_to_content_project(form: cgi.FieldStorage, user: dict) 
     record.setdefault("media", []).append(item)
     content_revision(record, user, "design_output_imported", "خروجی نهایی استودیو به فایل‌های انتشار افزوده شد.")
     save_content_project(record)
+    if form.getfirst("postToSubject", "") == "true":
+        try:
+            store = newsroom_messenger()
+            messenger_id = str(uuid.uuid4())
+            copied = store.copy_local_file(messenger_id, target, item["filename"], mime_type=item["mimeType"])
+            prof = user_profile_summary(str(user["id"]))
+            article = record.get("article") or {}
+            store.post_message(
+                message_id=messenger_id,
+                sender_kind="studio_user",
+                sender_id=str(user["id"]),
+                sender_name=prof["displayName"],
+                sender_username=prof["username"],
+                sender_avatar=prof["avatarUrl"],
+                source_key="create",
+                source_label="استودیو ساخت تصویر",
+                title=str(article.get("title") or design_project.get("title") or "تصویر استودیو").strip(),
+                body=str(article.get("caption") or record.get("rawText") or "").strip(),
+                attachments=[copied] if copied else [],
+                content_project_id=content_project_id,
+                external_dedup_key=f"design:{design_request_id}",
+            )
+        except Exception:
+            pass
     return {"project": content_project_view(record, True), "media": copy.deepcopy(item), "duplicate": False}
 
 
@@ -5725,6 +6150,12 @@ def access_view(include_contacts: bool = False) -> dict:
         web = details.get("web", {})
         safe["webUsername"] = web.get("username", "")
         safe["webEnabled"] = bool(web.get("username"))
+        safe["role"] = "owner" if user_id == OWNER_ID else ("admin" if details.get("status") == "active" and details.get("role") == "admin" else "member")
+        prof = user_profile_summary(user_id, details)
+        safe["displayName"] = prof["displayName"]
+        safe["firstName"] = prof["firstName"]
+        safe["lastName"] = prof["lastName"]
+        safe["avatarUrl"] = prof["avatarUrl"]
         public_users.append({"chatId": user_id, **safe})
     return {"ownerId": OWNER_ID, "users": public_users}
 
@@ -5760,29 +6191,52 @@ def content_team_sms(form: cgi.FieldStorage, user: dict) -> dict:
 def update_access(form: cgi.FieldStorage, requester: dict) -> dict:
     action = form.getfirst("action", "")
     target_id = form.getfirst("chatId", "").strip()
+    requester_id = str(requester.get("id", ""))
+    is_owner_requester = requester_id == OWNER_ID
     if action == "list":
         require_active_admin(requester)
-        return access_view(str(requester.get("id", "")) == OWNER_ID)
-    require_owner(requester)
-    if action not in {"add", "approve", "reject", "revoke", "set_contact"} or not re.fullmatch(r"\d{5,20}", target_id):
+        return access_view(access_role(requester_id) in {"owner", "admin"})
+    require_admin(requester)
+    if action not in {"add", "approve", "reject", "revoke", "set_contact", "set_role"} or not re.fullmatch(r"\d{5,20}", target_id):
         raise ClientError("دستور مدیریت دسترسی معتبر نیست.")
+    if action == "set_role":
+        require_owner(requester)
+        if target_id == OWNER_ID:
+            raise ClientError("نقش مدیر اصلی قابل تغییر نیست.")
+        role = form.getfirst("role", "member").strip()
+        if role not in {"admin", "member"}:
+            raise ClientError("نقش انتخاب‌شده معتبر نیست.")
+        access = load_access()
+        users = access.setdefault("users", {})
+        current = users.get(target_id, {})
+        if current.get("status") != "active":
+            raise ClientError("تنها کاربران فعال می‌توانند نقش ادمین دریافت کنند.", HTTPStatus.CONFLICT)
+        users[target_id] = {**current, "role": role, "roleUpdatedAt": int(time.time()), "roleUpdatedBy": requester_id}
+        save_access(access)
+        send_bot_message(target_id, "سطح دسترسی «ادمین استودیو» برای شما فعال شد." if role == "admin" else "سطح دسترسی «ادمین استودیو» شما به کاربر عادی تغییر یافت.")
+        return access_view(True)
     if target_id == OWNER_ID and action == "revoke":
         raise ClientError("دسترسی مدیر اصلی قابل مسدودسازی نیست.")
     access = load_access()
     users = access.setdefault("users", {})
     now = int(time.time())
     current = users.get(target_id, {})
+    if not is_owner_requester and (target_id == OWNER_ID or current.get("role") == "admin"):
+        raise ClientError("تنها مدیر اصلی می‌تواند وضعیت مالک یا ادمین‌ها را تغییر دهد.", HTTPStatus.FORBIDDEN)
     if action == "set_contact":
         if current.get("status") not in {"active", "owner"} and target_id != OWNER_ID:
             raise ClientError("شمارهٔ کاری فقط برای کاربر فعال ثبت می‌شود.")
         phone = re.sub(r"[\s\-()]", "", form.getfirst("workPhone", "")).replace("+98", "0").replace("0098", "0")
         if phone and not re.fullmatch(r"09\d{9}", phone):
             raise ClientError("شمارهٔ کاری باید یک شمارهٔ موبایل ایران باشد.")
-        users[target_id] = {**current, "workPhone": phone, "updatedAt": now, "updatedBy": str(requester["id"])}
+        users[target_id] = {**current, "workPhone": phone, "updatedAt": now, "updatedBy": requester_id}
         save_access(access)
         return access_view(True)
     status = {"add": "active", "approve": "active", "reject": "rejected", "revoke": "revoked"}[action]
-    users[target_id] = {**current, "status": status, "updatedAt": now, "updatedBy": str(requester["id"])}
+    next_record = {**current, "status": status, "updatedAt": now, "updatedBy": requester_id}
+    if status != "active":
+        next_record.pop("role", None)
+    users[target_id] = next_record
     save_access(access)
     if action != "add":
         message = "دسترسی شما به استودیو طراحی فعال شد." if status == "active" else "دسترسی شما به استودیو طراحی غیرفعال شد."
@@ -5791,7 +6245,7 @@ def update_access(form: cgi.FieldStorage, requester: dict) -> dict:
 
 
 def update_web_account(form: cgi.FieldStorage, requester: dict) -> dict:
-    require_owner(requester)
+    require_admin(requester)
     action = form.getfirst("action", "")
     target_id = form.getfirst("chatId", "").strip()
     if action not in {"provision", "disable"} or not re.fullmatch(r"\d{5,20}", target_id):
@@ -5799,6 +6253,8 @@ def update_web_account(form: cgi.FieldStorage, requester: dict) -> dict:
     access = load_access()
     users = access.setdefault("users", {})
     details = users.get(target_id, {})
+    if str(requester.get("id", "")) != OWNER_ID and (target_id == OWNER_ID or details.get("role") == "admin"):
+        raise ClientError("تنها مدیر اصلی می‌تواند حساب وب مالک یا ادمین‌ها را تغییر دهد.", HTTPStatus.FORBIDDEN)
     if target_id == OWNER_ID and not details:
         details = {"status": "owner", "addedBy": "system", "updatedAt": int(time.time())}
     if details.get("status") not in {"active", "owner"}:
@@ -5864,7 +6320,7 @@ def set_path(value: dict, path: list[object], content: str) -> None:
 
 
 def manage_prompts(form: cgi.FieldStorage, requester: dict) -> dict:
-    require_owner(requester)
+    require_admin(requester)
     action = form.getfirst("action", "list")
     image_prompts = [
         {"id": "image-base-prompt", "nodeId": "kalam-design-worker", "nodeName": "استودیو طراحی", "path": ["image-base"], "label": "پرامپت پایهٔ تصویر خبری", "content": image_base_prompt(), "category": "image"},
@@ -6630,7 +7086,7 @@ def engagement_box_request(path: str, method: str = "GET", payload: dict | None 
 
 def upload_engagement_rule_attachment(form: cgi.FieldStorage, user: dict) -> dict:
     """Store a rule attachment locally/S3 and issue a provider-fetchable URL."""
-    require_owner(user)
+    require_admin(user)
     account_id = form.getfirst("accountId", "").strip()
     config = engagement_config()
     if not account_id or not any(isinstance(account, dict) and engagement_account_ids_match(account.get("id"), account_id) for account in config.get("accounts", [])):
@@ -6665,8 +7121,10 @@ def upload_engagement_rule_attachment(form: cgi.FieldStorage, user: dict) -> dic
 
 
 def engagement_accounts(form: cgi.FieldStorage, user: dict) -> dict:
-    require_owner(user)
+    require_admin(user)
     action = form.getfirst("action", "list")
+    if action in {"save-connection", "delete-connection"}:
+        require_owner(user)
     bridge = managed_instagram_bridge()
     if bridge:
         if action == "connect-url":
@@ -6763,9 +7221,11 @@ def engagement_rules(form: cgi.FieldStorage, user: dict) -> dict:
                 # A BoxAPI story reply is delivered through a messaging
                 # webhook, but it is semantically a story reply in Studio.
                 item["eventTypes"] = ["story_reply"]
+            elif isinstance(item.get("scope"), dict) and item["scope"].get("kind") == "post":
+                item["eventTypes"] = ["comment"]
             public_rules.append(item)
         return {"rules": public_rules}
-    require_owner(user)
+    require_admin(user)
     if action == "delete":
         rule_id = form.getfirst("ruleId", "")
         rules = [rule for rule in rules if rule.get("ruleId") != rule_id]
@@ -6783,21 +7243,19 @@ def engagement_rules(form: cgi.FieldStorage, user: dict) -> dict:
         raise ClientError('وضعیت استفاده از زمینهٔ سازمان معتبر نیست.')
     scope_in = incoming.get("scope") if isinstance(incoming.get("scope"), dict) else {}
     scope = {}
-    if scope_in.get("kind") == "story":
+    if scope_in.get("kind") in {"story", "post"}:
         account_id, media_id = str(scope_in.get("accountId") or ""), str(scope_in.get("mediaId") or "")
         if not account_id or not media_id:
-            raise ClientError("محدودهٔ استوری کامل نیست.")
-        scope = {"kind": "story", "accountId": account_id[:180], "mediaId": media_id[:300]}
+            raise ClientError("محدودهٔ استوری یا پست کامل نیست.")
+        scope = {"kind": str(scope_in["kind"]), "accountId": account_id[:180], "mediaId": media_id[:300]}
     rule_id = str(incoming.get("ruleId") or uuid.uuid4())
     previous_rule = next((item for item in rules if item.get('ruleId') == rule_id), None)
     account_ids = [str(item) for item in incoming.get("accountIds", []) if isinstance(item, str)][:100]
     event_types = [str(item) for item in incoming.get("eventTypes", []) if isinstance(item, str)][:12]
     if scope:
-        # A scoped story rule must never silently broaden to another account.
+        # A scoped story/post rule must never silently broaden to another account.
         account_ids = [scope["accountId"]]
-        # The UI must never display the transport webhook type (messaging) for
-        # a rule that can only match replies to this one story.
-        event_types = ["story_reply"]
+        event_types = ["story_reply"] if scope["kind"] == "story" else ["comment"]
     match_in = incoming.get("match") if isinstance(incoming.get("match"), dict) else {}
     match_mode = str(match_in.get("mode") or "contains")
     # ``all`` was emitted by an earlier scoped-story editor.  Its empty
@@ -6819,7 +7277,7 @@ def engagement_rules(form: cgi.FieldStorage, user: dict) -> dict:
     def clean_action(value: object) -> dict:
         source = value if isinstance(value, dict) else {}
         mode = str(source.get("mode") or "approval")
-        if mode not in {"approval", "auto_reply", "ai_suggestion", "ai_auto_reply", "tag_admin", "showcase", "conversation_tag"}:
+        if mode not in {"approval", "auto_reply", "ai_suggestion", "ai_auto_reply", "tag_admin", "showcase", "conversation_tag", "comment_reply", "follow_gate"}:
             raise ClientError("نوع اقدام پاسخ‌گویی معتبر نیست.")
         character = str(source.get("character") or "none")
         if character not in {"none", "random", "kamran", "tara"}:
@@ -6867,6 +7325,11 @@ def engagement_rules(form: cgi.FieldStorage, user: dict) -> dict:
             showcase_cards.append({"cardId": str(card.get("cardId") or uuid.uuid4()), "title": title, "subtitle": str(card.get("subtitle") or "").strip()[:500], "image": {"attachmentId": attachment_id, "filename": Path(filename).name[:180], "storedFilename": stored_filename, "mimeType": mime_type[:100]}, "buttons": card_buttons[:3]})
         text = str(source.get("text") or "")[:3000]
         comment_reply_text = str(source.get("commentReplyText") or "").strip()[:1000]
+        dm_text = str(source.get("dmText") or "")[:3000]
+        like_comment = bool(source.get("likeComment", False))
+        follow_button_title = str(source.get("followButtonTitle") or "").strip()[:80]
+        follow_fail_text = str(source.get("followFailText") or "")[:3000]
+        follow_recheck_button_title = str(source.get("followRecheckButtonTitle") or "").strip()[:80]
         tag_name = engagement_tag_normalize(source.get("tagName", ""))
         tag_operation = str(source.get("tagOperation") or "add")
         if tag_operation not in {"add", "remove"}:
@@ -6875,15 +7338,38 @@ def engagement_rules(form: cgi.FieldStorage, user: dict) -> dict:
             tag_name = available_tags.get(tag_name.casefold(), "")
             if not tag_name:
                 raise ClientError("برای اقدام برچسب، یکی از برچسب‌های موجود را انتخاب کنید.")
+        if mode == "follow_gate":
+            if not text.strip():
+                text = DEFAULT_FOLLOW_GATE_PROMPT
+            if not follow_button_title:
+                follow_button_title = DEFAULT_FOLLOW_GATE_BUTTON
+            if not follow_fail_text.strip():
+                follow_fail_text = DEFAULT_FOLLOW_GATE_FAIL_TEXT
+            if not follow_recheck_button_title:
+                follow_recheck_button_title = DEFAULT_FOLLOW_GATE_RECHECK_BUTTON
+            engagement_require_instagram_text_limit(text, "پیام شرط فالو")
+            engagement_require_instagram_text_limit(follow_fail_text, "پیام ناموفق بودن فالو")
+        if comment_reply_text:
+            engagement_require_instagram_text_limit(comment_reply_text, "متن ریپلای کامنت")
+        if mode == "comment_reply" and dm_text.strip():
+            engagement_require_instagram_text_limit(dm_text, "پیام اول در دایرکت")
         # A Generic Template has its own short title/subtitle fields. Plain
         # Instagram DMs are capped by Meta in UTF-8 bytes, which is notably
         # shorter for Persian than a character counter suggests. Reject an
         # oversize static action at save time so BoxAPI never silently trims it.
         if mode == "auto_reply" and text:
             engagement_require_instagram_text_limit(text, "متن پاسخ ثابت")
+        cleaned = {"mode": mode, "text": text, "character": character, "buttons": buttons[:3], "attachments": attachments[:5], "showcaseCards": showcase_cards[:10], "conversationMaxMessages": min(max(int(source.get("conversationMaxMessages", 5) or 5), 1), 50), "tagName": tag_name, "tagOperation": tag_operation}
         if comment_reply_text:
-            engagement_require_instagram_text_limit(comment_reply_text, "متن ریپلای کامنت")
-        return {"mode": mode, "text": text, "commentReplyText": comment_reply_text, "character": character, "buttons": buttons[:3], "attachments": attachments[:5], "showcaseCards": showcase_cards[:10], "conversationMaxMessages": min(max(int(source.get("conversationMaxMessages", 5) or 5), 1), 50), "tagName": tag_name, "tagOperation": tag_operation}
+            cleaned["commentReplyText"] = comment_reply_text
+        if mode == "comment_reply":
+            cleaned["dmText"] = dm_text
+            cleaned["likeComment"] = like_comment
+        if mode == "follow_gate":
+            cleaned["followButtonTitle"] = follow_button_title
+            cleaned["followFailText"] = follow_fail_text
+            cleaned["followRecheckButtonTitle"] = follow_recheck_button_title
+        return cleaned
 
     incoming_actions = incoming.get("actions") if isinstance(incoming.get("actions"), list) else [incoming.get("action")]
     actions = [clean_action(value) for value in incoming_actions[:5]]
@@ -6908,8 +7394,15 @@ def engagement_rules(form: cgi.FieldStorage, user: dict) -> dict:
     # replay old failed/pending messages or resend its existing actions.
     newly_enabled = previous_rule is None or not previous_rule.get('enabled')
     if newly_enabled and rule.get("enabled") and any(
-        str(item.get("mode") or "") == "ai_auto_reply"
-        or str(item.get("mode") or "") == "showcase"
+        str(item.get("mode") or "") in {"ai_auto_reply", "showcase", "follow_gate"}
+        or (
+            str(item.get("mode") or "") == "comment_reply"
+            and (
+                str(item.get("text") or "").strip()
+                or str(item.get("dmText") or "").strip()
+                or bool(item.get("likeComment"))
+            )
+        )
         or (
             str(item.get("mode") or "") == "auto_reply"
             and (
@@ -7758,7 +8251,7 @@ def engagement_manage_knowledge(form: cgi.FieldStorage, user: dict) -> dict:
     action = form.getfirst("action", "list")
     if action == "list":
         return engagement_public_knowledge()
-    require_owner(user)
+    require_admin(user)
     knowledge = engagement_knowledge()
     if action in {"save", "optimize"}:
         try:
@@ -7786,7 +8279,7 @@ def engagement_manage_personas(form: cgi.FieldStorage, user: dict) -> dict:
     action = form.getfirst("action", "list")
     if action == "list":
         return engagement_personas()
-    require_owner(user)
+    require_admin(user)
     if action != "save":
         raise ClientError("دستور شخصیت پاسخ‌دهنده معتبر نیست.")
     try:
@@ -7958,6 +8451,7 @@ def engagement_bulk_reply(form: cgi.FieldStorage, user: dict) -> dict:
             failed.append({"eventId": source["eventId"], "error": "متن پاسخ خالی است."})
             continue
         try:
+            source["ruleId"] = rule.get("ruleId", "")
             account, connection = engagement_account_for_item(config, source)
             raw_data = engagement_event_data(source.get("raw"))
             comment_id = str((raw_data.get("comment") or {}).get("id") or raw_data.get("comment_id") or raw_data.get("id") or "")
@@ -8010,6 +8504,7 @@ def engagement_bulk_message(form: cgi.FieldStorage, user: dict) -> dict:
             continue
         seen_people.add(identity)
         try:
+            source["ruleId"] = rule.get("ruleId", "")
             account, connection = engagement_account_for_item(config, source)
             engagement_box_request("/service/actions/send_message", "POST", {"account_id": str(account.get("remoteAccountId") or ""), "recipient_id": identity[1], "message": text}, connection)
             source["status"] = "replied"
@@ -8046,6 +8541,8 @@ def engagement_rule_matches(rule: dict, item: dict) -> bool:
         return False
     scope = rule.get("scope") if isinstance(rule.get("scope"), dict) else {}
     if scope.get("kind") == "story" and (not engagement_account_ids_match(scope.get("accountId"), item.get("accountId")) or str(scope.get("mediaId") or "") != str(item.get("mediaId") or "")):
+        return False
+    if scope.get("kind") == "post" and (not engagement_is_comment(item) or not engagement_account_ids_match(scope.get("accountId"), item.get("accountId")) or str(scope.get("mediaId") or "") != str(item.get("mediaId") or "")):
         return False
     match = rule.get("match") if isinstance(rule.get("match"), dict) else {}
     raw_terms = match.get("terms") if isinstance(match.get("terms"), list) else re.split(r"[\r\n]+", str(match.get("text") or ""))
@@ -8533,7 +9030,7 @@ def engagement_send_showcase(account: dict, connection: dict, source: dict, card
 
 
 def engagement_showcases(form: cgi.FieldStorage, user: dict) -> dict:
-    require_owner(user)
+    require_admin(user)
     config = engagement_config()
     action = form.getfirst("action", "list")
     if action == "list":
@@ -8582,6 +9079,486 @@ def engagement_showcases(form: cgi.FieldStorage, user: dict) -> dict:
         engagement_merge_save(items)
         return {"item": outgoing, "source": source}
     raise ClientError("عملیات ویترین معتبر نیست.")
+def engagement_extract_comment_id(source: dict) -> str:
+    raw_data = engagement_event_data(source.get("raw"))
+    return str((raw_data.get("comment") or {}).get("id") or raw_data.get("comment_id") or raw_data.get("id") or "")
+
+
+def engagement_follow_key(account_id: object, sender_id: object) -> str:
+    return f"{str(account_id or '').rsplit(':', 1)[-1]}:{str(sender_id or '')}"
+
+
+def engagement_extract_follow_status(payload: object) -> str:
+    candidates: list[dict] = []
+    if isinstance(payload, dict):
+        for key in ("result", "data"):
+            nested = payload.get(key)
+            if isinstance(nested, dict):
+                candidates.append(nested)
+        candidates.append(payload)
+    for item in candidates:
+        for field in ("is_user_follow_business", "is_following", "following", "follow_status", "status"):
+            if field not in item or item[field] is None:
+                continue
+            raw = item[field]
+            if raw is True or str(raw).strip().lower() in {"true", "following"}:
+                return "following"
+            if raw is False or str(raw).strip().lower() in {"false", "not_following"}:
+                return "not_following"
+    return "unknown"
+
+
+def engagement_get_follow_status(account_id: object, sender_id: object, max_age_seconds: int = 300) -> str:
+    key = engagement_follow_key(account_id, sender_id)
+    with _ENGAGEMENT_FOLLOW_LOCK:
+        cache = engagement_load(ENGAGEMENT_FOLLOW_STATUS_FILE, {})
+    entry = cache.get(key) if isinstance(cache, dict) else None
+    if not isinstance(entry, dict):
+        return "unknown"
+    checked_at = int(entry.get("checkedAt") or 0)
+    if max_age_seconds > 0 and int(time.time()) - checked_at > max_age_seconds:
+        return "unknown"
+    status = str(entry.get("status") or "unknown")
+    return status if status in {"following", "not_following"} else "unknown"
+
+
+def engagement_set_follow_status(account_id: object, sender_id: object, status: str) -> None:
+    if status not in {"following", "not_following", "unknown"}:
+        return
+    key = engagement_follow_key(account_id, sender_id)
+    with _ENGAGEMENT_FOLLOW_LOCK:
+        cache = engagement_load(ENGAGEMENT_FOLLOW_STATUS_FILE, {})
+        if not isinstance(cache, dict):
+            cache = {}
+        cache[key] = {"status": status, "checkedAt": int(time.time())}
+        if len(cache) > 10000:
+            ordered = sorted(cache.items(), key=lambda pair: int((pair[1] or {}).get("checkedAt", 0)), reverse=True)[:8000]
+            cache = dict(ordered)
+        engagement_save(ENGAGEMENT_FOLLOW_STATUS_FILE, cache)
+
+
+def engagement_load_follow_gates() -> list[dict]:
+    now = int(time.time())
+    with _ENGAGEMENT_FOLLOW_LOCK:
+        raw = engagement_load(ENGAGEMENT_FOLLOW_GATES_FILE, [])
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict) and item.get("gateId") and int(item.get("expiresAt") or 0) > now]
+
+
+def engagement_save_follow_gates(gates: list[dict]) -> None:
+    now = int(time.time())
+    cleaned = [item for item in gates if isinstance(item, dict) and item.get("gateId") and int(item.get("expiresAt") or 0) > now][-2000:]
+    with _ENGAGEMENT_FOLLOW_LOCK:
+        engagement_save(ENGAGEMENT_FOLLOW_GATES_FILE, cleaned)
+
+
+def engagement_upsert_follow_gate(gate: dict) -> None:
+    with _ENGAGEMENT_FOLLOW_LOCK:
+        now = int(time.time())
+        raw = engagement_load(ENGAGEMENT_FOLLOW_GATES_FILE, [])
+        gates = [item for item in (raw if isinstance(raw, list) else []) if isinstance(item, dict) and item.get("gateId") and int(item.get("expiresAt") or 0) > now and item.get("gateId") != gate.get("gateId")]
+        gates.append(gate)
+        engagement_save(ENGAGEMENT_FOLLOW_GATES_FILE, gates[-2000:])
+
+
+def engagement_remove_follow_gate(gate_id: str) -> None:
+    with _ENGAGEMENT_FOLLOW_LOCK:
+        now = int(time.time())
+        raw = engagement_load(ENGAGEMENT_FOLLOW_GATES_FILE, [])
+        gates = [item for item in (raw if isinstance(raw, list) else []) if isinstance(item, dict) and item.get("gateId") and int(item.get("expiresAt") or 0) > now and item.get("gateId") != gate_id]
+        engagement_save(ENGAGEMENT_FOLLOW_GATES_FILE, gates)
+
+
+def engagement_has_open_dm_window(records: dict[str, dict], account_id: object, sender_id: object) -> bool:
+    cutoff = int(time.time()) - 24 * 3600
+    for item in records.values():
+        if not isinstance(item, dict):
+            continue
+        if item.get("direction") == "outgoing" or engagement_is_comment(item):
+            continue
+        if not engagement_account_ids_match(item.get("accountId"), account_id):
+            continue
+        if str(item.get("senderId") or "") != str(sender_id or ""):
+            continue
+        if int(item.get("receivedAt") or 0) >= cutoff:
+            return True
+    return False
+
+
+def engagement_record_outgoing(
+    records: dict[str, dict],
+    source: dict,
+    text: str,
+    *,
+    rule_id: str = "",
+    is_ai: bool = False,
+    max_messages: int = 0,
+    event_type: str = "",
+) -> dict:
+    outgoing = {
+        "eventId": str(uuid.uuid4()),
+        "platform": "instagram",
+        "accountId": source.get("accountId", ""),
+        "eventType": event_type or ("comment" if engagement_is_comment(source) else "messaging"),
+        "senderId": source.get("senderId", ""),
+        "senderName": "پاسخ خودکار",
+        "senderUsername": source.get("senderUsername", ""),
+        "direction": "outgoing",
+        "parentEventId": source.get("eventId", ""),
+        "text": text,
+        "receivedAt": int(time.time()),
+        "receivedAtMs": int(time.time() * 1000),
+        "status": "sent",
+        "ruleId": rule_id,
+        "autoReply": True,
+        "aiAutoReply": is_ai,
+        "conversationMaxMessages": max_messages,
+        "mediaId": source.get("mediaId", ""),
+        "mediaType": source.get("mediaType", ""),
+        "mediaThumbnail": source.get("mediaThumbnail", ""),
+        "mediaUrl": source.get("mediaUrl", ""),
+        "storyContext": source.get("storyContext", ""),
+    }
+    records[outgoing["eventId"]] = outgoing
+    return outgoing
+
+
+def engagement_send_dm_text(
+    account: dict,
+    connection: dict,
+    recipient_id: str,
+    text: str,
+    buttons: list[dict] | None = None,
+    comment_id: str = "",
+    dm_window_open: bool = True,
+) -> None:
+    engagement_require_instagram_text_limit(text, "متن اقدام پاسخ خودکار")
+    clean_buttons = [button for button in (buttons or []) if isinstance(button, dict) and str(button.get("title") or "").strip()][:3]
+    if dm_window_open or not comment_id:
+        send_payload: dict[str, object] = {"account_id": str(account.get("remoteAccountId") or ""), "recipient_id": str(recipient_id), "message": text}
+        if clean_buttons:
+            send_payload["buttons"] = clean_buttons
+        engagement_box_request("/service/actions/send_message", "POST", send_payload, connection)
+        return
+    private_payload: dict[str, object] = {"account_id": str(account.get("remoteAccountId") or ""), "comment_id": str(comment_id), "message": text}
+    if clean_buttons:
+        private_payload["buttons"] = clean_buttons
+    engagement_box_request("/service/actions/private_reply", "POST", private_payload, connection)
+
+
+def engagement_apply_conversation_tag_actions(records: dict[str, dict], source: dict, tag_actions: list[dict]) -> None:
+    if not tag_actions:
+        return
+    available_tags = {tag.casefold(): tag for tag in engagement_tag_catalog(records)}
+    current_tags = [str(tag) for tag in source.get("tags", []) if str(tag)] if isinstance(source.get("tags"), list) else []
+    for tag_action in tag_actions:
+        tag_name = available_tags.get(str(tag_action.get("tagName") or "").casefold(), "")
+        if not tag_name:
+            continue
+        if str(tag_action.get("tagOperation") or "add") == "remove":
+            current_tags = [tag for tag in current_tags if tag.casefold() != tag_name.casefold()]
+        elif not any(tag.casefold() == tag_name.casefold() for tag in current_tags):
+            current_tags.append(tag_name)
+    current_tags = current_tags[:12]
+    for record in records.values():
+        if isinstance(record, dict) and engagement_account_ids_match(record.get("accountId"), source.get("accountId")) and str(record.get("senderId") or "") == str(source.get("senderId") or ""):
+            record["tags"] = current_tags
+    source["tags"] = current_tags
+    try:
+        engagement_sync_tags(source, current_tags)
+        source.pop("tagSyncError", None)
+    except Exception:
+        source["tagSyncError"] = "همگام‌سازی برچسب با تازه‌سیستم انجام نشد."
+
+
+def engagement_execute_dm_actions(
+    records: dict[str, dict],
+    source: dict,
+    account: dict,
+    connection: dict,
+    rule: dict,
+    actions: list[dict],
+    dm_window_open: bool,
+    comment_id: str = "",
+) -> tuple[list[str], bool]:
+    """Deliver a sequence of DM actions, respecting Meta's 24h DM window on comments."""
+    response_texts: list[str] = []
+    is_ai = False
+    tag_actions = [item for item in actions if str(item.get("mode") or "") == "conversation_tag"]
+    engagement_apply_conversation_tag_actions(records, source, tag_actions)
+    dm_actions = [item for item in actions if str(item.get("mode") or "") in {"auto_reply", "ai_auto_reply", "showcase"}]
+    if not dm_actions:
+        return response_texts, is_ai
+
+    if not dm_window_open and comment_id:
+        first_action = dm_actions[0]
+        first_mode = str(first_action.get("mode") or "")
+        first_attachments = first_action.get("attachments") if isinstance(first_action.get("attachments"), list) else []
+        first_buttons = first_action.get("buttons") if isinstance(first_action.get("buttons"), list) else []
+        first_text = (
+            engagement_ai_reply(records, source, rule, first_action)
+            if first_mode == "ai_auto_reply"
+            else str(first_action.get("text") or "").strip()
+        )
+        single_text_only = len(dm_actions) == 1 and first_mode != "showcase" and not first_attachments and bool(first_text)
+        if single_text_only:
+            engagement_send_dm_text(account, connection, str(source.get("senderId") or ""), first_text, buttons=first_buttons, comment_id=comment_id, dm_window_open=False)
+            is_ai = first_mode == "ai_auto_reply"
+            response_texts.append(first_text)
+            return response_texts, is_ai
+        # Multi-part DM, media attachments, or showcases require the user to open a
+        # 24h DM session. Send a private_reply prompt with a continue button and
+        # deliver the remaining parts automatically on click.
+        gate_id = str(uuid.uuid4())
+        deferred: list[dict] = []
+        if first_mode == "showcase":
+            deferred = dm_actions
+            intro = "برای دریافت کارت‌ها و محتوای کامل روی دکمهٔ زیر بزنید 👇"
+        elif first_text:
+            intro = first_text
+            if first_attachments:
+                deferred.append({"mode": "auto_reply", "text": "", "attachments": first_attachments})
+            deferred.extend(dm_actions[1:])
+        else:
+            intro = "برای دریافت فایل‌ها و ادامهٔ محتوا روی دکمهٔ زیر بزنید 👇"
+            deferred = dm_actions
+        continue_buttons = [{"type": "postback", "title": "دریافت ادامهٔ محتوا 📩", "payload": f"{ENGAGEMENT_CONTINUE_DM_PREFIX}{gate_id}"}]
+        engagement_send_dm_text(account, connection, str(source.get("senderId") or ""), intro, buttons=continue_buttons, comment_id=comment_id, dm_window_open=False)
+        now_ts = int(time.time())
+        engagement_upsert_follow_gate({
+            "gateId": gate_id,
+            "ruleId": str(rule.get("ruleId") or ""),
+            "sourceEventId": str(source.get("eventId") or ""),
+            "accountId": str(source.get("accountId") or ""),
+            "remoteAccountId": str(account.get("remoteAccountId") or ""),
+            "senderId": str(source.get("senderId") or ""),
+            "senderUsername": str(source.get("senderUsername") or ""),
+            "isComment": True,
+            "commentId": comment_id,
+            "mediaId": str(source.get("mediaId") or ""),
+            "mediaType": str(source.get("mediaType") or ""),
+            "mediaThumbnail": str(source.get("mediaThumbnail") or ""),
+            "mediaUrl": str(source.get("mediaUrl") or ""),
+            "storyContext": str(source.get("storyContext") or ""),
+            "state": "waiting_continue",
+            "dmWindowOpen": False,
+            "privateReplyUsed": True,
+            "gateAction": {},
+            "remainingActions": deferred,
+            "createdAt": now_ts,
+            "updatedAt": now_ts,
+            "expiresAt": now_ts + 7 * 86400,
+        })
+        response_texts.append(intro)
+        return response_texts, is_ai
+
+    for action in dm_actions:
+        action_mode = str(action.get("mode") or "")
+        if action_mode == "showcase":
+            cards = action.get("showcaseCards") if isinstance(action.get("showcaseCards"), list) else []
+            if not cards:
+                continue
+            engagement_send_showcase(account, connection, source, cards)
+            card_copy = [
+                " — ".join(part for part in (str(card.get("title") or "").strip(), str(card.get("subtitle") or "").strip()) if part)
+                for card in cards if isinstance(card, dict)
+            ]
+            response_texts.append("ویترین: " + " | ".join(card_copy)[:1000])
+            continue
+        text = engagement_ai_reply(records, source, rule, action) if action_mode == "ai_auto_reply" else str(action.get("text") or "").strip()
+        attachments = action.get("attachments") if isinstance(action.get("attachments"), list) else []
+        if not text and not attachments:
+            continue
+        buttons = action.get("buttons") if isinstance(action.get("buttons"), list) else []
+        if text:
+            engagement_send_dm_text(account, connection, str(source.get("senderId") or ""), text, buttons=buttons, comment_id=comment_id, dm_window_open=True)
+        if attachments:
+            engagement_send_rule_attachments(account, connection, source, attachments)
+        response_texts.append(text or "پیوست رسانه‌ای")
+        is_ai = is_ai or action_mode == "ai_auto_reply"
+    return response_texts, is_ai
+
+
+def engagement_send_follow_gate_prompt(
+    records: dict[str, dict],
+    gate: dict,
+    account: dict,
+    connection: dict,
+    *,
+    is_recheck_fail: bool = False,
+) -> None:
+    gate_action = gate.get("gateAction") if isinstance(gate.get("gateAction"), dict) else {}
+    if is_recheck_fail:
+        prompt = str(gate_action.get("followFailText") or DEFAULT_FOLLOW_GATE_FAIL_TEXT).strip()
+        btn_title = str(gate_action.get("followRecheckButtonTitle") or DEFAULT_FOLLOW_GATE_RECHECK_BUTTON).strip()
+    else:
+        prompt = str(gate_action.get("text") or DEFAULT_FOLLOW_GATE_PROMPT).strip()
+        btn_title = str(gate_action.get("followButtonTitle") or DEFAULT_FOLLOW_GATE_BUTTON).strip()
+    buttons = [{"type": "postback", "title": btn_title[:80], "payload": f"{ENGAGEMENT_FOLLOW_CHECK_PREFIX}{gate['gateId']}"}]
+    dm_open = bool(gate.get("dmWindowOpen")) or is_recheck_fail or not gate.get("isComment")
+    engagement_send_dm_text(
+        account,
+        connection,
+        str(gate.get("senderId") or ""),
+        prompt,
+        buttons=buttons,
+        comment_id=str(gate.get("commentId") or ""),
+        dm_window_open=dm_open,
+    )
+    gate_source = {
+        "eventId": gate.get("sourceEventId", ""),
+        "accountId": gate.get("accountId", ""),
+        "senderId": gate.get("senderId", ""),
+        "senderUsername": gate.get("senderUsername", ""),
+        "mediaId": gate.get("mediaId", ""),
+        "mediaType": gate.get("mediaType", ""),
+        "mediaThumbnail": gate.get("mediaThumbnail", ""),
+        "mediaUrl": gate.get("mediaUrl", ""),
+        "storyContext": gate.get("storyContext", ""),
+    }
+    engagement_record_outgoing(records, gate_source, prompt, rule_id=str(gate.get("ruleId") or ""), event_type="messaging")
+
+
+def engagement_follow_gate_timeout(gate_id: str, nonce: str) -> None:
+    try:
+        gates = engagement_load_follow_gates()
+        gate = next((item for item in gates if item.get("gateId") == gate_id), None)
+        if not gate or gate.get("recheckNonce") != nonce:
+            return
+        if gate.get("state") not in {"checking_initial", "checking_recheck"}:
+            return
+        is_recheck = gate.get("state") == "checking_recheck"
+        config = engagement_config()
+        account, connection = engagement_account_for_item(config, {"accountId": gate.get("accountId", "")})
+        entries: list[dict] = engagement_load(ENGAGEMENT_INBOX_FILE, [])  # type: ignore[assignment]
+        records = {str(item.get("eventId")): item for item in entries if isinstance(item, dict) and item.get("eventId")}
+        engagement_send_follow_gate_prompt(records, gate, account, connection, is_recheck_fail=is_recheck)
+        gate["state"] = "waiting_button"
+        gate["privateReplyUsed"] = True
+        gate["updatedAt"] = int(time.time())
+        engagement_upsert_follow_gate(gate)
+        engagement_merge_save(list(records.values()))
+    except Exception:
+        return
+
+
+def engagement_schedule_follow_gate_timeout(gate_id: str, nonce: str, delay_seconds: float = 12.0) -> None:
+    if delay_seconds <= 0:
+        return
+    timer = threading.Timer(delay_seconds, engagement_follow_gate_timeout, args=(gate_id, nonce))
+    timer.daemon = True
+    timer.start()
+
+
+def engagement_resolve_follow_gates_on_status(
+    account_id: str,
+    sender_id: str,
+    follow_status: str,
+    config: dict,
+    records: dict[str, dict] | None = None,
+) -> bool:
+    gates = engagement_load_follow_gates()
+    matched = [
+        gate for gate in gates
+        if engagement_account_ids_match(gate.get("accountId"), account_id)
+        and str(gate.get("senderId") or "") == str(sender_id or "")
+        and gate.get("state") in {"checking_initial", "checking_recheck"}
+    ]
+    if not matched:
+        return False
+    own_records = records is None
+    if records is None:
+        entries: list[dict] = engagement_load(ENGAGEMENT_INBOX_FILE, [])  # type: ignore[assignment]
+        records = {str(item.get("eventId")): item for item in entries if isinstance(item, dict) and item.get("eventId")}
+    rules: list[dict] = engagement_load(ENGAGEMENT_RULES_FILE, [])  # type: ignore[assignment]
+    rule_by_id = {str(item.get("ruleId") or ""): item for item in rules if isinstance(item, dict)}
+    for gate in matched:
+        try:
+            account, connection = engagement_account_for_item(config, {"accountId": gate.get("accountId", "")})
+            if follow_status == "following":
+                rule = rule_by_id.get(str(gate.get("ruleId") or ""), {"ruleId": gate.get("ruleId", "")})
+                gate_source = {
+                    "eventId": gate.get("sourceEventId", ""),
+                    "accountId": gate.get("accountId", ""),
+                    "eventType": "comment" if gate.get("isComment") else "messaging",
+                    "senderId": gate.get("senderId", ""),
+                    "senderUsername": gate.get("senderUsername", ""),
+                    "mediaId": gate.get("mediaId", ""),
+                    "mediaType": gate.get("mediaType", ""),
+                    "mediaThumbnail": gate.get("mediaThumbnail", ""),
+                    "mediaUrl": gate.get("mediaUrl", ""),
+                    "storyContext": gate.get("storyContext", ""),
+                }
+                dm_open = bool(gate.get("dmWindowOpen")) or engagement_has_open_dm_window(records, gate.get("accountId"), gate.get("senderId"))
+                remaining = gate.get("remainingActions") if isinstance(gate.get("remainingActions"), list) else []
+                texts, is_ai = engagement_execute_dm_actions(
+                    records, gate_source, account, connection, rule, remaining, dm_open, comment_id=str(gate.get("commentId") or ""),
+                )
+                if texts:
+                    engagement_record_outgoing(records, gate_source, "\n".join(texts), rule_id=str(gate.get("ruleId") or ""), is_ai=is_ai, event_type="messaging")
+                engagement_remove_follow_gate(str(gate["gateId"]))
+            else:
+                is_recheck = gate.get("state") == "checking_recheck"
+                engagement_send_follow_gate_prompt(records, gate, account, connection, is_recheck_fail=is_recheck)
+                gate["state"] = "waiting_button"
+                gate["privateReplyUsed"] = True
+                if is_recheck:
+                    gate["dmWindowOpen"] = True
+                gate["updatedAt"] = int(time.time())
+                engagement_upsert_follow_gate(gate)
+        except Exception as exc:
+            gate["state"] = "waiting_button"
+            gate["lastError"] = str(exc)[:300]
+            engagement_upsert_follow_gate(gate)
+    if own_records:
+        engagement_merge_save(list(records.values()))
+    return True
+
+
+def engagement_handle_gate_postback(records: dict[str, dict], source: dict, config: dict) -> bool:
+    payload = str(source.get("buttonPayload") or "")
+    if not (payload.startswith(ENGAGEMENT_FOLLOW_CHECK_PREFIX) or payload.startswith(ENGAGEMENT_CONTINUE_DM_PREFIX)):
+        return False
+    is_continue = payload.startswith(ENGAGEMENT_CONTINUE_DM_PREFIX)
+    gate_id = payload[len(ENGAGEMENT_CONTINUE_DM_PREFIX if is_continue else ENGAGEMENT_FOLLOW_CHECK_PREFIX):].strip()
+    gates = engagement_load_follow_gates()
+    gate = next((item for item in gates if item.get("gateId") == gate_id), None)
+    if not gate:
+        source["status"] = "auto_replied"
+        return True
+    try:
+        account, connection = engagement_account_for_item(config, source)
+        gate["dmWindowOpen"] = True
+        gate["updatedAt"] = int(time.time())
+        if is_continue:
+            rules: list[dict] = engagement_load(ENGAGEMENT_RULES_FILE, [])  # type: ignore[assignment]
+            rule = next((item for item in rules if isinstance(item, dict) and str(item.get("ruleId") or "") == str(gate.get("ruleId") or "")), {"ruleId": gate.get("ruleId", "")})
+            remaining = gate.get("remainingActions") if isinstance(gate.get("remainingActions"), list) else []
+            texts, is_ai = engagement_execute_dm_actions(records, source, account, connection, rule, remaining, True, comment_id=str(gate.get("commentId") or ""))
+            if texts:
+                engagement_record_outgoing(records, source, "\n".join(texts), rule_id=str(gate.get("ruleId") or ""), is_ai=is_ai, event_type="messaging")
+            engagement_remove_follow_gate(gate_id)
+            source["status"] = "auto_replied"
+            return True
+        nonce = str(uuid.uuid4())
+        gate["state"] = "checking_recheck"
+        gate["recheckNonce"] = nonce
+        engagement_upsert_follow_gate(gate)
+        try:
+            engagement_box_request("/service/actions/follow_status", "POST", {"account_id": str(account.get("remoteAccountId") or ""), "customer_id": str(source.get("senderId") or "")}, connection)
+            engagement_schedule_follow_gate_timeout(gate_id, nonce)
+        except Exception:
+            engagement_send_follow_gate_prompt(records, gate, account, connection, is_recheck_fail=True)
+            gate["state"] = "waiting_button"
+            engagement_upsert_follow_gate(gate)
+        source["status"] = "auto_replied"
+    except Exception as exc:
+        source["status"] = "auto_reply_failed"
+        source["autoReplyError"] = str(exc)[:500]
+    return True
+
+
 def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: dict) -> None:
     """Run the first matching rule, including bounded AI conversations.
 
@@ -8628,7 +9605,6 @@ def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: 
         actions = engagement_rule_actions(rule)
         if not actions:
             continue
-        source["ruleId"] = rule.get("ruleId", "")
         primary = actions[0]
         mode = str(primary.get("mode") or "approval")
         instruction = str(primary.get("text") or "").strip()
@@ -8663,44 +9639,28 @@ def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: 
         # or after an AI/static response and are applied to the whole current
         # account+contact thread; they never invent a new label at runtime.
         tag_actions = [action for action in actions if str(action.get("mode") or "") == "conversation_tag"]
-        if tag_actions and not continuation:
-            available_tags = {tag.casefold(): tag for tag in engagement_tag_catalog(records)}
-            current_tags = [str(tag) for tag in source.get("tags", []) if str(tag)] if isinstance(source.get("tags"), list) else []
-            for tag_action in tag_actions:
-                tag_name = available_tags.get(str(tag_action.get("tagName") or "").casefold(), "")
-                if not tag_name:
-                    continue
-                if str(tag_action.get("tagOperation") or "add") == "remove":
-                    current_tags = [tag for tag in current_tags if tag.casefold() != tag_name.casefold()]
-                elif not any(tag.casefold() == tag_name.casefold() for tag in current_tags):
-                    current_tags.append(tag_name)
-            current_tags = current_tags[:12]
-            for record in records.values():
-                if isinstance(record, dict) and engagement_account_ids_match(record.get("accountId"), source.get("accountId")) and str(record.get("senderId") or "") == str(source.get("senderId") or ""):
-                    record["tags"] = current_tags
-            source["tags"] = current_tags
-            try:
-                engagement_sync_tags(source, current_tags)
-                source.pop("tagSyncError", None)
-            except Exception:
-                source["tagSyncError"] = "همگام‌سازی برچسب با تازه‌سیستم انجام نشد."
-        executable = [
-            action for action in actions
-            if (
-                str(action.get("mode") or "") == "ai_auto_reply"
-                or (
-                    str(action.get("mode") or "") == "showcase"
-                    and bool(action.get("showcaseCards"))
-                )
-                or (
-                    str(action.get("mode") or "") == "auto_reply"
-                    and (
-                        str(action.get("text") or "").strip()
-                        or bool(action.get("attachments"))
-                    )
-                )
-            )
-        ]
+        follow_gate_index = next((idx for idx, action in enumerate(actions) if str(action.get("mode") or "") == "follow_gate"), -1)
+        if tag_actions and not continuation and follow_gate_index == -1:
+            engagement_apply_conversation_tag_actions(records, source, tag_actions)
+        elif tag_actions and not continuation and follow_gate_index > 0:
+            engagement_apply_conversation_tag_actions(records, source, [action for action in actions[:follow_gate_index] if str(action.get("mode") or "") == "conversation_tag"])
+
+        is_comment = engagement_is_comment(source)
+        def action_is_executable(action: dict) -> bool:
+            action_mode = str(action.get("mode") or "")
+            if action_mode == "ai_auto_reply":
+                return True
+            if action_mode == "showcase":
+                return bool(action.get("showcaseCards"))
+            if action_mode == "follow_gate":
+                return True
+            if action_mode == "comment_reply":
+                return is_comment and bool(str(action.get("text") or "").strip() or str(action.get("dmText") or "").strip() or action.get("likeComment"))
+            if action_mode == "auto_reply":
+                return bool(str(action.get("text") or "").strip() or action.get("attachments"))
+            return False
+
+        executable = [action for action in actions if action_is_executable(action)]
         if not executable:
             if tag_actions:
                 source["status"] = "tagged"
@@ -8730,73 +9690,127 @@ def engagement_apply_auto_rules(records: dict[str, dict], source: dict, config: 
                 cooldown_hit = True
                 continue
         try:
+            source["ruleId"] = rule.get("ruleId", "")
             account, connection = engagement_account_for_item(config, source)
-            if engagement_is_comment(source):
-                # Instagram comment replies have no attachment support. The
-                # text action remains valid; media actions are skipped rather
-                # than being misrepresented as sent.
-                comment_responses: list[str] = []
-                comment_reply_text = ""
-                for action in executable:
-                    comment_reply_text = str(action.get("commentReplyText") or comment_reply_text).strip()
-                    if str(action.get("mode") or "") == "showcase":
-                        engagement_send_showcase(account, connection, source, action.get("showcaseCards") or [])
-                        comment_responses.append("ویترین")
-                        continue
-                    text = engagement_ai_reply(records, source, rule, action) if str(action.get("mode")) == "ai_auto_reply" else str(action.get("text") or "").strip()
-                    attachments = action.get("attachments") if isinstance(action.get("attachments"), list) else []
-                    if text:
-                        engagement_require_instagram_text_limit(text, "متن اقدام پاسخ خودکار")
-                        send_payload = {"account_id": str(account.get("remoteAccountId") or ""), "recipient_id": str(source["senderId"]), "message": text}
-                        if action.get("buttons"): send_payload["buttons"] = action["buttons"][:3]
-                        engagement_box_request("/service/actions/send_message", "POST", send_payload, connection)
-                        comment_responses.append(text)
-                    if attachments: engagement_send_rule_attachments(account, connection, source, attachments)
-                    is_ai = is_ai or str(action.get("mode")) == "ai_auto_reply"
-                comment_reply_text = comment_reply_text or "توضیحات تکمیلی در دایرکت برای شما ارسال شد."
-                raw_data = engagement_event_data(source.get("raw"))
-                comment_id = str((raw_data.get("comment") or {}).get("id") or raw_data.get("comment_id") or raw_data.get("id") or "")
-                if not comment_id: raise ClientError("شناسهٔ کامنت برای پاسخ خودکار در وب‌هوک نیست.")
-                engagement_box_request("/service/actions/reply_comment", "POST", {"account_id": str(account.get("remoteAccountId") or ""), "comment_id": comment_id, "message": comment_reply_text}, connection)
-                response_text = "\n".join(comment_responses) or comment_reply_text
-            else:
-                response_texts: list[str] = []
-                is_ai = False
-                for action in executable:
-                    action_mode = str(action.get("mode") or "")
-                    if action_mode == "showcase":
-                        cards = action.get("showcaseCards") if isinstance(action.get("showcaseCards"), list) else []
-                        engagement_send_showcase(account, connection, source, cards)
-                        # The carousel is a native Instagram message, not a
-                        # text message. Preserve its visible card copy in the
-                        # internal inbox instead of the misleading `ویترین:`.
-                        card_copy = [
-                            " — ".join(part for part in (str(card.get("title") or "").strip(), str(card.get("subtitle") or "").strip()) if part)
-                            for card in cards if isinstance(card, dict)
-                        ]
-                        response_texts.append("ویترین: " + " | ".join(card_copy)[:1000])
-                        continue
-                    text = engagement_ai_reply(records, source, rule, action) if action_mode == "ai_auto_reply" else str(action.get("text") or "").strip()
-                    attachments = action.get("attachments") if isinstance(action.get("attachments"), list) else []
-                    if not text and not attachments:
-                        continue
-                    buttons = action.get("buttons") if isinstance(action.get("buttons"), list) else []
-                    if text:
-                        engagement_require_instagram_text_limit(text, "متن اقدام پاسخ خودکار")
-                        send_payload = {"account_id": str(account.get("remoteAccountId") or ""), "recipient_id": str(source["senderId"]), "message": text}
-                        if buttons:
-                            send_payload["buttons"] = buttons[:3]
-                        engagement_box_request("/service/actions/send_message", "POST", send_payload, connection)
-                    if attachments:
-                        engagement_send_rule_attachments(account, connection, source, attachments)
-                    response_texts.append(text or "پیوست رسانه‌ای")
-                    is_ai = is_ai or action_mode == "ai_auto_reply"
-                response_text = "\n".join(response_texts)
-            # Keep enough metadata for the next inbound message to continue
-            # exactly this AI conversation and to stop at its configured cap.
-            outgoing = {"eventId": str(uuid.uuid4()), "platform": "instagram", "accountId": source.get("accountId", ""), "eventType": "comment" if engagement_is_comment(source) else "messaging", "senderId": source.get("senderId", ""), "senderName": "پاسخ خودکار", "senderUsername": source.get("senderUsername", ""), "direction": "outgoing", "parentEventId": source.get("eventId", ""), "text": response_text, "receivedAt": int(time.time()), "receivedAtMs": int(time.time() * 1000), "status": "sent", "ruleId": rule.get("ruleId", ""), "autoReply": True, "aiAutoReply": is_ai, "conversationMaxMessages": max((int(action.get("conversationMaxMessages", 5) or 5) for action in executable if str(action.get("mode")) == "ai_auto_reply"), default=0), "mediaId": source.get("mediaId", ""), "mediaType": source.get("mediaType", ""), "mediaThumbnail": source.get("mediaThumbnail", ""), "mediaUrl": source.get("mediaUrl", ""), "storyContext": source.get("storyContext", "")}
-            records[outgoing["eventId"]] = outgoing
+            comment_id = engagement_extract_comment_id(source) if is_comment else ""
+            dm_window_open = (not is_comment) or engagement_has_open_dm_window(records, source.get("accountId"), source.get("senderId"))
+            gate_pos = next((idx for idx, item in enumerate(executable) if str(item.get("mode") or "") == "follow_gate"), -1)
+            pre_gate = executable[:gate_pos] if gate_pos >= 0 else executable
+            post_gate = executable[gate_pos + 1:] if gate_pos >= 0 else []
+
+            # Preserve trailing conversation tags placed after follow_gate so they run once verified.
+            if gate_pos >= 0:
+                orig_gate_idx = next((idx for idx, item in enumerate(actions) if str(item.get("mode") or "") == "follow_gate"), -1)
+                if orig_gate_idx >= 0:
+                    post_gate = [*post_gate, *[item for item in actions[orig_gate_idx + 1:] if str(item.get("mode") or "") == "conversation_tag"]]
+
+            comment_texts: list[str] = []
+            pre_dm_actions: list[dict] = []
+            deferred_dm_actions: list[dict] = []
+            for action in pre_gate:
+                action_mode = str(action.get("mode") or "")
+                if action_mode == "comment_reply":
+                    if not comment_id:
+                        raise ClientError("شناسهٔ کامنت برای پاسخ خودکار در وب‌هوک نیست.")
+                    reply_text = str(action.get("text") or "").strip()
+                    if reply_text:
+                        engagement_box_request("/service/actions/reply_comment", "POST", {"account_id": str(account.get("remoteAccountId") or ""), "comment_id": comment_id, "message": reply_text}, connection)
+                        comment_texts.append(reply_text)
+                    dm_text = str(action.get("dmText") or "").strip()
+                    if dm_text:
+                        synthetic_dm = {"mode": "auto_reply", "text": dm_text, "attachments": [], "buttons": []}
+                        if gate_pos >= 0 and not dm_window_open:
+                            deferred_dm_actions.append(synthetic_dm)
+                        else:
+                            pre_dm_actions.append(synthetic_dm)
+                else:
+                    pre_dm_actions.append(action)
+
+            if is_comment and comment_id and not comment_texts:
+                legacy_comment_reply = next((str(a.get("commentReplyText") or "").strip() for a in executable if str(a.get("commentReplyText") or "").strip()), "")
+                if legacy_comment_reply:
+                    engagement_box_request("/service/actions/reply_comment", "POST", {"account_id": str(account.get("remoteAccountId") or ""), "comment_id": comment_id, "message": legacy_comment_reply}, connection)
+                    comment_texts.append(legacy_comment_reply)
+
+            if comment_texts:
+                engagement_record_outgoing(
+                    records, source, "\n".join(comment_texts),
+                    rule_id=str(rule.get("ruleId") or ""), event_type="comment",
+                )
+
+            is_ai = False
+            max_ai_msgs = max((int(action.get("conversationMaxMessages", 5) or 5) for action in executable if str(action.get("mode")) == "ai_auto_reply"), default=0)
+            if pre_dm_actions:
+                dm_texts, dm_is_ai = engagement_execute_dm_actions(
+                    records, source, account, connection, rule, pre_dm_actions, dm_window_open, comment_id=comment_id,
+                )
+                is_ai = is_ai or dm_is_ai
+                if dm_texts:
+                    engagement_record_outgoing(
+                        records, source, "\n".join(dm_texts),
+                        rule_id=str(rule.get("ruleId") or ""), is_ai=dm_is_ai, max_messages=max_ai_msgs, event_type="messaging",
+                    )
+
+            if gate_pos >= 0:
+                gate_action = executable[gate_pos]
+                remaining = [*deferred_dm_actions, *post_gate]
+                cached_follow = engagement_get_follow_status(source.get("accountId"), source.get("senderId"), max_age_seconds=300)
+                if cached_follow == "following":
+                    if remaining:
+                        post_texts, post_is_ai = engagement_execute_dm_actions(
+                            records, source, account, connection, rule, remaining, dm_window_open, comment_id=comment_id,
+                        )
+                        is_ai = is_ai or post_is_ai
+                        if post_texts:
+                            engagement_record_outgoing(
+                                records, source, "\n".join(post_texts),
+                                rule_id=str(rule.get("ruleId") or ""), is_ai=post_is_ai, max_messages=max_ai_msgs, event_type="messaging",
+                            )
+                else:
+                    gate_id = str(uuid.uuid4())
+                    nonce = str(uuid.uuid4())
+                    now_ts = int(time.time())
+                    gate = {
+                        "gateId": gate_id,
+                        "ruleId": str(rule.get("ruleId") or ""),
+                        "sourceEventId": str(source.get("eventId") or ""),
+                        "accountId": str(source.get("accountId") or ""),
+                        "remoteAccountId": str(account.get("remoteAccountId") or ""),
+                        "senderId": str(source.get("senderId") or ""),
+                        "senderUsername": str(source.get("senderUsername") or ""),
+                        "isComment": is_comment,
+                        "commentId": comment_id,
+                        "mediaId": str(source.get("mediaId") or ""),
+                        "mediaType": str(source.get("mediaType") or ""),
+                        "mediaThumbnail": str(source.get("mediaThumbnail") or ""),
+                        "mediaUrl": str(source.get("mediaUrl") or ""),
+                        "storyContext": str(source.get("storyContext") or ""),
+                        "state": "waiting_button" if cached_follow == "not_following" else "checking_initial",
+                        "recheckNonce": nonce,
+                        "dmWindowOpen": dm_window_open,
+                        "privateReplyUsed": False,
+                        "gateAction": gate_action,
+                        "remainingActions": remaining,
+                        "createdAt": now_ts,
+                        "updatedAt": now_ts,
+                        "expiresAt": now_ts + 7 * 86400,
+                    }
+                    if cached_follow == "not_following":
+                        engagement_send_follow_gate_prompt(records, gate, account, connection, is_recheck_fail=False)
+                        gate["privateReplyUsed"] = True
+                        engagement_upsert_follow_gate(gate)
+                    else:
+                        engagement_upsert_follow_gate(gate)
+                        try:
+                            engagement_box_request("/service/actions/follow_status", "POST", {"account_id": str(account.get("remoteAccountId") or ""), "customer_id": str(source.get("senderId") or "")}, connection)
+                            engagement_schedule_follow_gate_timeout(gate_id, nonce)
+                        except Exception:
+                            engagement_send_follow_gate_prompt(records, gate, account, connection, is_recheck_fail=False)
+                            gate["state"] = "waiting_button"
+                            gate["privateReplyUsed"] = True
+                            engagement_upsert_follow_gate(gate)
             source["status"] = "auto_replied"
+            source["ruleId"] = rule.get("ruleId", "")
             source.pop("autoReplyError", None)
         except Exception as exc:
             source["status"] = "auto_reply_failed"
@@ -8843,14 +9857,13 @@ def ingest_box_webhook(environ: dict, start_response) -> list[bytes]:
             # Keep a single stable value internally. Older stored events remain
             # supported by engagement_is_comment().
             event_type = "comment" if raw_event_type in {"comment", "comments"} else raw_event_type
-            # `POST /service/actions/list_posts` completes through this same
-            # webhook. It is metadata for comment cards, not an inbox message;
-            # persisting it separately prevents blank provider actions from
-            # appearing as "پیام بدون متن".
+            # `POST /service/actions/list_posts` and `list_stories` complete through
+            # this same webhook. They are card metadata, not inbox messages; persisting
+            # them separately prevents blank provider actions from appearing as "پیام بدون متن".
             if callback_kind in {"list_posts", "list_post", "list_stories", "list_story"}:
                 received += max(1, engagement_store_post_previews(data, account_id, "story" if "stor" in callback_kind else ""))
                 continue
-            if engagement_is_system_event({"eventType": raw_event_type}) and callback_kind not in {"show_profile", "profile", "profile_result", "user_profile"}:
+            if engagement_is_system_event({"eventType": raw_event_type}) and callback_kind not in {"show_profile", "profile", "profile_result", "user_profile", "follow_status"}:
                 received += 1
                 continue
             if not isinstance(data, dict):
@@ -8901,10 +9914,25 @@ def ingest_box_webhook(environ: dict, start_response) -> list[bytes]:
                             # the short-lived CDN URL without making the profile
                             # callback wait on a third-party image download.
                             queue_engagement_item_media(old_item)
+            if raw_event_type.lower() in {"follow_status", "action.follow_status"}:
+                follow_req = data.get("request") if isinstance(data.get("request"), dict) else {}
+                follow_res = data.get("result") if isinstance(data.get("result"), dict) else {}
+                customer_id = str(follow_req.get("customer_id") or data.get("customer_id") or follow_res.get("sender_id") or follow_res.get("user_id") or follow_res.get("id") or sender or "")
+                follow_status = engagement_extract_follow_status(data)
+                if customer_id:
+                    engagement_set_follow_status(account_id, customer_id, follow_status)
+                    engagement_resolve_follow_gates_on_status(account_id, customer_id, follow_status, config, records=records)
+                received += 1
+                continue
             # Profile lookup is delivered asynchronously by BoxAPI. It enriches
             # the existing chat and must never appear as a new blank message.
             is_profile_event = callback_kind in {"show_profile", "profile", "profile_result", "user_profile"} or ((sender_name or sender_username or sender_photo) and not text and not isinstance(message.get("message"), dict))
             if is_profile_event:
+                if sender:
+                    profile_follow = engagement_extract_follow_status(profile if isinstance(profile, dict) else data)
+                    if profile_follow != "unknown":
+                        engagement_set_follow_status(account_id, sender, profile_follow)
+                        engagement_resolve_follow_gates_on_status(account_id, sender, profile_follow, config, records=records)
                 received += 1
                 continue
             previous = records.get(event_id, {})
@@ -8934,7 +9962,8 @@ def ingest_box_webhook(environ: dict, start_response) -> list[bytes]:
                 records[event_id] = claimed
                 current = claimed
                 if owns_claim:
-                    engagement_apply_auto_rules(records, current, config)
+                    if not engagement_handle_gate_postback(records, current, config):
+                        engagement_apply_auto_rules(records, current, config)
                     current = records[event_id]
                     # No matching rule leaves the message visible as a normal
                     # new inbox item; do not strand it in processing state.
@@ -10013,7 +11042,7 @@ def manage_video_assets(form: cgi.FieldStorage, user: dict) -> dict:
     if access_status(str(user.get("id", ""))) not in {"owner", "active"}:
         raise ClientError("دسترسی شما در انتظار تأیید مدیر است.", HTTPStatus.FORBIDDEN)
     if scope == "studio":
-        require_owner(user)
+        require_admin(user)
     registry = video_asset_registry()
     if action == "add":
         kind, entity_id = form.getfirst("kind", ""), form.getfirst("entityId", "")
@@ -10067,7 +11096,7 @@ def manage_video_assets(form: cgi.FieldStorage, user: dict) -> dict:
             raise ClientError("تصویر مرجع پیدا نشد.", HTTPStatus.NOT_FOUND)
         asset_scope = video_asset_scope(asset)
         if action in {"set_default", "update_profile"} or asset_scope == "studio":
-            require_owner(user)
+            require_admin(user)
         elif str(asset.get("ownerId", "")) != str(user.get("id", "")) and str(user.get("id", "")) != OWNER_ID:
             raise ClientError("اجازهٔ حذف این تصویر مرجع را ندارید.", HTTPStatus.FORBIDDEN)
         if action == "delete":
@@ -11140,6 +12169,178 @@ def manage_video_projects(path: str, form: cgi.FieldStorage, user: dict):
     return video_project_view(record)
 
 
+def manage_newsroom_messages(form: cgi.FieldStorage, user: dict) -> dict:
+    require_content_project_access(user)
+    _seed_newsroom_once()
+    store = newsroom_messenger()
+    uid = str(user["id"])
+    action = form.getfirst("action", "list").strip()
+    if action == "unread":
+        return store.unread_status(uid)
+    if action == "mark_read":
+        try:
+            up_to = int(form.getfirst("upToSeq", "0") or 0)
+        except ValueError:
+            up_to = 0
+        return store.mark_read(uid, up_to)
+    if action == "list":
+        try:
+            before_seq = int(form.getfirst("beforeSeq", "0") or 0)
+        except ValueError:
+            before_seq = 0
+        try:
+            since_seq = int(form.getfirst("sinceSeq", "0") or 0)
+        except ValueError:
+            since_seq = 0
+        try:
+            limit = int(form.getfirst("limit", "50") or 50)
+        except ValueError:
+            limit = 50
+        return store.list_messages(
+            uid,
+            before_seq=before_seq,
+            since_seq=since_seq,
+            limit=limit,
+            source_key=form.getfirst("sourceKey", "").strip(),
+            sender_id=form.getfirst("senderId", "").strip(),
+            query=form.getfirst("query", "").strip(),
+            mark_read=form.getfirst("markRead", "") == "true",
+        )
+    if action == "send":
+        title = form.getfirst("title", "").strip()
+        body = form.getfirst("body", "").strip()
+        reply_to_id = form.getfirst("replyToId", "").strip()
+        forward_origin = form.getfirst("forwardOrigin", "").strip()
+        uploads = [item for item in (form.list or []) if getattr(item, "name", "") == "media" and getattr(item, "filename", "")]
+        if not title and not body and not uploads:
+            raise ClientError("متن، تیتر یا فایل پیوست را وارد کنید.")
+        if len(uploads) > _NEWSROOM_MESSENGER.MAX_ATTACHMENTS_PER_MESSAGE:
+            raise ClientError("تعداد فایل‌های پیوست بیش از حد مجاز است.")
+        msg_id = str(uuid.uuid4())
+        attachments: list[dict] = []
+        for upload in uploads:
+            raw = upload.file.read(_NEWSROOM_MESSENGER.MAX_MEDIA_BYTES + 1)
+            if not raw or len(raw) > _NEWSROOM_MESSENGER.MAX_MEDIA_BYTES:
+                raise ClientError(f"حجم فایل «{Path(str(upload.filename)).name}» بیش از ۲۵ مگابایت یا خالی است.")
+            saved = store.save_uploaded_bytes(msg_id, str(upload.filename), raw, mime_type=str(getattr(upload, "type", "") or ""))
+            if not saved:
+                raise ClientError(f"فرمت فایل «{Path(str(upload.filename)).name}» پشتیبانی نمی‌شود.")
+            attachments.append(saved)
+        prof = user_profile_summary(uid)
+        result = store.post_message(
+            message_id=msg_id,
+            sender_kind="studio_user",
+            sender_id=uid,
+            sender_name=prof["displayName"],
+            sender_username=prof["username"],
+            sender_avatar=prof["avatarUrl"],
+            source_key="manual",
+            source_label="ارسال دستی تحریریه",
+            title=title,
+            body=body,
+            reply_to_id=reply_to_id,
+            forward_origin=forward_origin,
+            attachments=attachments,
+        )
+        return result
+    if action == "react":
+        message_id = form.getfirst("messageId", "").strip()
+        reaction = form.getfirst("reaction", "").strip()
+        prof = user_profile_summary(uid)
+        try:
+            return store.toggle_reaction(message_id, uid, prof["displayName"], reaction)
+        except ValueError as exc:
+            raise ClientError(str(exc)) from exc
+        except KeyError as exc:
+            raise ClientError(str(exc), HTTPStatus.NOT_FOUND) from exc
+    if action == "delete":
+        message_id = form.getfirst("messageId", "").strip()
+        try:
+            return store.delete_message(message_id, uid, access_role(uid) in {"owner", "admin"})
+        except PermissionError as exc:
+            raise ClientError(str(exc), HTTPStatus.FORBIDDEN) from exc
+        except KeyError as exc:
+            raise ClientError(str(exc), HTTPStatus.NOT_FOUND) from exc
+    raise ClientError("دستور گروه سوژه خبری معتبر نیست.")
+
+
+def manage_newsroom_bots(form: cgi.FieldStorage, user: dict) -> dict:
+    require_owner(user)
+    store = newsroom_messenger()
+    action = form.getfirst("action", "list").strip()
+    if action == "list":
+        return {"bots": store.list_bot_configs()}
+    if action == "poll_now":
+        results = store.poll_all_once()
+        return {"results": results, "bots": store.list_bot_configs()}
+    channel = form.getfirst("channel", "").strip()
+    if action == "delete":
+        try:
+            store.delete_bot_config(channel)
+            return {"bots": store.list_bot_configs()}
+        except ValueError as exc:
+            raise ClientError(str(exc)) from exc
+    if action == "save":
+        token = form.getfirst("token", "").strip()
+        enabled = form.getfirst("enabled", "true") == "true"
+        raw_chats = form.getfirst("allowedChats", "")
+        chats = _NEWSROOM_MESSENGER.parse_allowed_chats(raw_chats)
+        try:
+            saved = store.save_bot_config(channel, token=token, enabled=enabled, allowed_chats=chats, verify=True)
+            if enabled:
+                store.poll_channel_once(channel)
+            return {"bot": saved, "bots": store.list_bot_configs()}
+        except (ValueError, RuntimeError) as exc:
+            raise ClientError(str(exc)) from exc
+    raise ClientError("دستور ربات‌های خبر معتبر نیست.")
+
+
+def ingest_telegram_newsroom_webhook(environ: dict, start_response):
+    store = newsroom_messenger()
+    cfg = store.get_bot_config("telegram")
+    if not cfg or not cfg.get("enabled"):
+        return json_response(start_response, HTTPStatus.NOT_FOUND, {"error": "telegram_newsroom_bot_disabled"})
+    secret = environ.get("HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN", "")
+    expected = str(cfg.get("webhook_secret") or "")
+    if not expected or not hmac.compare_digest(secret, expected):
+        return json_response(start_response, HTTPStatus.FORBIDDEN, {"error": "invalid_telegram_secret"})
+    try:
+        size = int(environ.get("CONTENT_LENGTH") or 0)
+        if size <= 0 or size > 2 * 1024 * 1024:
+            return json_response(start_response, HTTPStatus.BAD_REQUEST, {"error": "invalid_body"})
+        payload = json.loads(environ["wsgi.input"].read(size).decode("utf-8"))
+        allowed = _NEWSROOM_MESSENGER.parse_allowed_chats(json.loads(cfg.get("allowed_chats_json") or "[]"))
+        store.ingest_telegram_update(payload, token=str(cfg.get("token") or ""), allowed_chats=allowed)
+        return json_response(start_response, HTTPStatus.OK, {"ok": True})
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return json_response(start_response, HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
+
+
+def ingest_rubika_newsroom_webhook(environ: dict, start_response):
+    store = newsroom_messenger()
+    cfg = store.get_bot_config("rubika")
+    if not cfg or not cfg.get("enabled"):
+        return json_response(start_response, HTTPStatus.NOT_FOUND, {"error": "rubika_newsroom_bot_disabled"})
+    query = urllib.parse.parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
+    secret = query.get("secret", [""])[0]
+    expected = str(cfg.get("webhook_secret") or "")
+    if not expected or not hmac.compare_digest(secret, expected):
+        return json_response(start_response, HTTPStatus.FORBIDDEN, {"error": "invalid_rubika_secret"})
+    try:
+        size = int(environ.get("CONTENT_LENGTH") or 0)
+        if size <= 0 or size > 2 * 1024 * 1024:
+            return json_response(start_response, HTTPStatus.BAD_REQUEST, {"error": "invalid_body"})
+        payload = json.loads(environ["wsgi.input"].read(size).decode("utf-8"))
+        allowed = _NEWSROOM_MESSENGER.parse_allowed_chats(json.loads(cfg.get("allowed_chats_json") or "[]"))
+        if isinstance(payload, dict) and isinstance(payload.get("update"), dict):
+            store.ingest_rubika_update(payload["update"], token=str(cfg.get("token") or ""), allowed_chats=allowed)
+        elif isinstance(payload, dict):
+            store.ingest_rubika_update(payload, token=str(cfg.get("token") or ""), allowed_chats=allowed)
+        return json_response(start_response, HTTPStatus.OK, {"ok": True})
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return json_response(start_response, HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
+
+
 def app(environ, start_response):
     _TAZE_BRIDGE_CONTEXT.scope = ""
     _TAZE_BRIDGE_CONTEXT.last_mid = ""
@@ -11147,6 +12348,38 @@ def app(environ, start_response):
     method = environ.get("REQUEST_METHOD", "GET")
     if method == "GET" and path == "/healthz":
         return json_response(start_response, HTTPStatus.OK, {"status": "ok"})
+    if method == "GET" and path == "/users/avatar":
+        query = urllib.parse.parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
+        uid, filename, signature = query.get("user", [""])[0], query.get("file", [""])[0], query.get("signature", [""])[0]
+        try:
+            expires = int(query.get("expires", ["0"])[0])
+            target = avatar_file_path(uid, filename)
+        except (ValueError, ClientError):
+            return json_response(start_response, HTTPStatus.BAD_REQUEST, {"error": "invalid_avatar"})
+        expected = hmac.new(N8N_SHARED_SECRET.encode("utf-8"), f"avatar:{uid}:{filename}:{expires}".encode("utf-8"), hashlib.sha256).hexdigest()
+        if not N8N_SHARED_SECRET or expires < int(time.time()) or not hmac.compare_digest(signature, expected):
+            return json_response(start_response, HTTPStatus.FORBIDDEN, {"error": "expired_avatar_url"})
+        if not target.is_file() and not restore_media_from_s3(target):
+            return json_response(start_response, HTTPStatus.NOT_FOUND, {"error": "avatar_not_found"})
+        return file_response(start_response, target, s3_media_content_type(target), cache_control="private, max-age=43200")
+    if method == "GET" and path == "/newsroom/media":
+        query = urllib.parse.parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
+        msg_id, filename, signature = query.get("msg", [""])[0], query.get("file", [""])[0], query.get("signature", [""])[0]
+        try:
+            expires = int(query.get("expires", ["0"])[0])
+            target = newsroom_messenger().media_target_path(msg_id, filename)
+        except (ValueError, TypeError):
+            return json_response(start_response, HTTPStatus.BAD_REQUEST, {"error": "invalid_media"})
+        expected = hmac.new(N8N_SHARED_SECRET.encode("utf-8"), f"newsroom:{msg_id}:{filename}:{expires}".encode("utf-8"), hashlib.sha256).hexdigest()
+        if not N8N_SHARED_SECRET or expires < int(time.time()) or not hmac.compare_digest(signature, expected):
+            return json_response(start_response, HTTPStatus.FORBIDDEN, {"error": "expired_media_url"})
+        if not target.is_file() and not restore_media_from_s3(target):
+            return json_response(start_response, HTTPStatus.NOT_FOUND, {"error": "media_not_cached"})
+        return file_response(start_response, target, s3_media_content_type(target), cache_control="private, max-age=43200")
+    if method == "POST" and path == "/newsroom/bot/telegram/webhook":
+        return ingest_telegram_newsroom_webhook(environ, start_response)
+    if method == "POST" and path == "/newsroom/bot/rubika/webhook":
+        return ingest_rubika_newsroom_webhook(environ, start_response)
     if method == "GET" and path == "/video-assets/output":
         query = urllib.parse.parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
         asset_id, signature = query.get("assetId", [""])[0], query.get("signature", [""])[0]
@@ -11244,7 +12477,7 @@ def app(environ, start_response):
             return json_response(start_response, exc.status, {"error": exc.message})
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
             return json_response(start_response, HTTPStatus.BAD_REQUEST, {"error": "invalid_draft"})
-        if method != "POST" or path not in {"/design-requests", "/design-prompts/preview", "/design-prompts/preview-asset", "/design-prompts/preview-bundle", "/design-captions/preview", "/design-story-summary", "/video-projects/create", "/video-projects/prompt", "/video-projects/prompt-asset", "/video-projects/prompt-bundle", "/video-projects/list", "/video-projects/get", "/video-projects/retry", "/video-projects/cancel", "/video-projects/output", "/session", "/web/session", "/web/login", "/web/otp/request", "/web/otp/verify", "/web/logout", "/settings/access", "/settings/web-accounts", "/settings/prompts", "/settings/image-model", "/settings/text-models", "/settings/video-assets", "/notifications/subscription", "/club/admin", "/club/ai-suggestion", "/engagement/accounts", "/engagement/inbox", "/engagement/read", "/engagement/media/recover", "/engagement/rules", "/engagement/rule-attachment", "/engagement/reply", "/engagement/profile", "/engagement/story-context", "/engagement/tags", "/engagement/knowledge", "/engagement/personas", "/engagement/showcases", "/engagement/sales-integration", "/engagement/sales-lead", "/engagement/ai-suggestion", "/engagement/bulk-reply", "/engagement/bulk-message", "/news-seeker/list", "/news-seeker/request", "/news-seeker/queue", "/library/projects", "/content-projects/create", "/content-projects/list", "/content-projects/get", "/content-projects/update", "/content-projects/delete", "/content-projects/archive-engagement", "/content-projects/archive-club", "/content-projects/team-sms", "/content-projects/attach-design", "/content-projects/import-design-output", "/content-projects/upload-media", "/content-projects/delete-media", "/content-projects/media-output", "/content-projects/compress-video", "/content-projects/run-reporter", "/content-projects/site-suggest", "/content-projects/site-terms", "/content-projects/publish-text", "/content-projects/publish-photo", "/content-projects/publish-media", "/content-projects/publish-site", "/drafts/get", "/drafts/output", "/jobs/status", "/jobs/series", "/jobs/cancel", "/jobs/retry", "/jobs/edit", "/jobs/edit-form", "/jobs/recompose", "/jobs/output", "/jobs/deliver", "/jobs/caption", "/tools/morning-local", "/tools/market", "/tools/sport", "/tools/occasion", "/tools/content-ideas"}:
+        if method != "POST" or path not in {"/design-requests", "/design-prompts/preview", "/design-prompts/preview-asset", "/design-prompts/preview-bundle", "/design-captions/preview", "/design-story-summary", "/video-projects/create", "/video-projects/prompt", "/video-projects/prompt-asset", "/video-projects/prompt-bundle", "/video-projects/list", "/video-projects/get", "/video-projects/retry", "/video-projects/cancel", "/video-projects/output", "/session", "/web/session", "/web/login", "/web/otp/request", "/web/otp/verify", "/web/logout", "/users/profile", "/newsroom/messages", "/newsroom/bots", "/settings/access", "/settings/web-accounts", "/settings/prompts", "/settings/image-model", "/settings/text-models", "/settings/video-assets", "/notifications/subscription", "/club/admin", "/club/ai-suggestion", "/engagement/accounts", "/engagement/inbox", "/engagement/read", "/engagement/media/recover", "/engagement/rules", "/engagement/rule-attachment", "/engagement/reply", "/engagement/profile", "/engagement/story-context", "/engagement/tags", "/engagement/knowledge", "/engagement/personas", "/engagement/showcases", "/engagement/sales-integration", "/engagement/sales-lead", "/engagement/ai-suggestion", "/engagement/bulk-reply", "/engagement/bulk-message", "/news-seeker/list", "/news-seeker/request", "/news-seeker/queue", "/library/projects", "/content-projects/create", "/content-projects/list", "/content-projects/get", "/content-projects/update", "/content-projects/delete", "/content-projects/archive-engagement", "/content-projects/archive-club", "/content-projects/team-sms", "/content-projects/attach-design", "/content-projects/import-design-output", "/content-projects/upload-media", "/content-projects/delete-media", "/content-projects/media-output", "/content-projects/compress-video", "/content-projects/run-reporter", "/content-projects/site-suggest", "/content-projects/site-terms", "/content-projects/publish-text", "/content-projects/publish-photo", "/content-projects/publish-media", "/content-projects/publish-site", "/drafts/get", "/drafts/output", "/jobs/status", "/jobs/series", "/jobs/cancel", "/jobs/retry", "/jobs/edit", "/jobs/edit-form", "/jobs/recompose", "/jobs/output", "/jobs/deliver", "/jobs/caption", "/tools/morning-local", "/tools/market", "/tools/sport", "/tools/occasion", "/tools/content-ideas"}:
             return json_response(start_response, HTTPStatus.NOT_FOUND, {"error": "not_found"})
     try:
         content_length = int(environ.get("CONTENT_LENGTH") or 0)
@@ -11255,12 +12488,14 @@ def app(environ, start_response):
         form = cgi.FieldStorage(fp=environ["wsgi.input"], environ=environ, keep_blank_values=True)
         if path == "/web/login":
             user, cookie = web_login(form, environ)
-            return json_response(start_response, HTTPStatus.OK, {"userId": str(user["id"]), "access": access_status(str(user["id"])), "username": user["webUsername"], "auth": "web"}, [cookie])
+            prof = user_profile_summary(str(user["id"]))
+            return json_response(start_response, HTTPStatus.OK, {"userId": str(user["id"]), "access": access_status(str(user["id"])), "role": access_role(str(user["id"])), "username": user["webUsername"], "auth": "web", "displayName": prof["displayName"], "firstName": prof["firstName"], "lastName": prof["lastName"], "avatarUrl": prof["avatarUrl"]}, [cookie])
         if path == "/web/otp/request":
             return json_response(start_response, HTTPStatus.OK, web_request_otp(form, environ))
         if path == "/web/otp/verify":
             user, cookie = web_login_otp(form, environ)
-            return json_response(start_response, HTTPStatus.OK, {"userId": str(user["id"]), "access": access_status(str(user["id"])), "username": user["webUsername"], "auth": "sms"}, [cookie])
+            prof = user_profile_summary(str(user["id"]))
+            return json_response(start_response, HTTPStatus.OK, {"userId": str(user["id"]), "access": access_status(str(user["id"])), "role": access_role(str(user["id"])), "username": user["webUsername"], "auth": "sms", "displayName": prof["displayName"], "firstName": prof["firstName"], "lastName": prof["lastName"], "avatarUrl": prof["avatarUrl"]}, [cookie])
         if path == "/web/logout":
             revoke_current_web_session(environ)
             return json_response(start_response, HTTPStatus.OK, {"loggedOut": True}, [clear_web_session_cookie()])
@@ -11268,10 +12503,18 @@ def app(environ, start_response):
             user = web_session_user(environ)
             if not user:
                 raise ClientError("نشست وب فعال نیست.", HTTPStatus.UNAUTHORIZED)
-            return json_response(start_response, HTTPStatus.OK, {"userId": str(user["id"]), "access": access_status(str(user["id"])), "username": user["webUsername"], "auth": "web"})
+            prof = user_profile_summary(str(user["id"]))
+            return json_response(start_response, HTTPStatus.OK, {"userId": str(user["id"]), "access": access_status(str(user["id"])), "role": access_role(str(user["id"])), "username": user["webUsername"], "auth": "web", "displayName": prof["displayName"], "firstName": prof["firstName"], "lastName": prof["lastName"], "avatarUrl": prof["avatarUrl"]})
         telegram_user = authenticated_user(form, environ)
         if path == "/session":
-            return json_response(start_response, HTTPStatus.OK, {"userId": str(telegram_user["id"]), "access": access_status(str(telegram_user["id"])), "auth": telegram_user.get("auth")})
+            prof = user_profile_summary(str(telegram_user["id"]))
+            return json_response(start_response, HTTPStatus.OK, {"userId": str(telegram_user["id"]), "access": access_status(str(telegram_user["id"])), "role": access_role(str(telegram_user["id"])), "auth": telegram_user.get("auth"), "displayName": prof["displayName"], "firstName": prof["firstName"], "lastName": prof["lastName"], "avatarUrl": prof["avatarUrl"]})
+        if path == "/users/profile":
+            return json_response(start_response, HTTPStatus.OK, manage_user_profile(form, telegram_user))
+        if path == "/newsroom/messages":
+            return json_response(start_response, HTTPStatus.OK, manage_newsroom_messages(form, telegram_user))
+        if path == "/newsroom/bots":
+            return json_response(start_response, HTTPStatus.OK, manage_newsroom_bots(form, telegram_user))
         if path == "/settings/access":
             return json_response(start_response, HTTPStatus.OK, update_access(form, telegram_user))
         if path == "/settings/web-accounts":
@@ -11513,8 +12756,16 @@ class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
 if os.environ.get("KALAM_TAZE_INSTAGRAM_URL") and os.environ.get("KALAM_TAZE_INSTAGRAM_TOKEN"):
     managed_instagram_bridge().start()
 
+if (
+    "gunicorn" in Path(sys.argv[0] or "").name.lower()
+    or "gunicorn" in os.environ.get("SERVER_SOFTWARE", "").lower()
+):
+    DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o750)
+    newsroom_messenger().start_poller(interval_seconds=5.0)
+
 
 if __name__ == "__main__":
     DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o750)
+    newsroom_messenger().start_poller(interval_seconds=5.0)
     print(f"Kalam design gateway listening on {HOST}:{PORT}")
     make_server(HOST, PORT, app, server_class=ThreadingWSGIServer).serve_forever()
