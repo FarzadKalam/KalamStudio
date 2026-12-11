@@ -28,6 +28,8 @@ rules = module.engagement_load(module.ENGAGEMENT_RULES_FILE, [])
 rules = [rule for rule in rules if isinstance(rule, dict) and rule.get('enabled')]
 entries = module.engagement_load(module.ENGAGEMENT_INBOX_FILE, [])
 records = {str(item.get('eventId')): item for item in entries if isinstance(item, dict) and item.get('eventId')}
+all_comments = [item for item in records.values() if module.engagement_is_comment(item)]
+latest_comments = sorted(all_comments, key=lambda item: int(item.get('receivedAt') or 0), reverse=True)[:10]
 keyword_comments = []
 candidates = []
 for item in records.values():
@@ -54,6 +56,13 @@ config = module.engagement_config()
 result = {
     'matched': len(candidates),
     'keywordComments': len(keyword_comments),
+    'totalRecords': len(records),
+    'totalComments': len(all_comments),
+    'latestCommentAt': max((int(item.get('receivedAt') or 0) for item in all_comments), default=0),
+    'latestComments': [
+        {'eventId': str(item.get('eventId') or ''), 'receivedAt': int(item.get('receivedAt') or 0), 'status': str(item.get('status') or ''), 'text': str(item.get('text') or '')[:240], 'accountId': str(item.get('accountId') or '')}
+        for item in latest_comments
+    ],
     'activeRules': [
         {'ruleId': str(rule.get('ruleId') or ''), 'name': str(rule.get('name') or ''), 'eventTypes': rule.get('eventTypes', []), 'match': (rule.get('match') or {}).get('terms', [])}
         for rule in rules
