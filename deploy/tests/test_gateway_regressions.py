@@ -72,6 +72,13 @@ class GatewayRegressionTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.data_dir = Path(self.temporary.name)
         gateway.DATA_DIR = self.data_dir
+        gateway.IMAGE_BASE_PROMPT_FILE = self.data_dir / "prompts" / "image-base.txt"
+        gateway.IMAGE_NON_NEWS_PROMPT_FILE = self.data_dir / "prompts" / "image-non-news-base.txt"
+        gateway.IMAGE_STYLE_PROMPT_FILE = self.data_dir / "prompts" / "image-style.txt"
+        gateway.IMAGE_TEMPLATE_PROMPT_DIR = self.data_dir / "prompts" / "templates"
+        gateway.TEXT_PROMPT_DIR = self.data_dir / "prompts" / "editorial"
+        gateway.TEXT_MASTER_PROMPT_FILE = gateway.TEXT_PROMPT_DIR / "master.txt"
+        gateway.TEXT_EXTRACT_PROMPT_FILE = gateway.TEXT_PROMPT_DIR / "extract.txt"
         gateway.VIDEO_ASSET_DIR = self.data_dir / "video-assets"
         gateway.VIDEO_ASSET_REGISTRY_FILE = gateway.VIDEO_ASSET_DIR / "registry.json"
         gateway.NEWS_SEEKER_DIR = self.data_dir / "news-seeker"

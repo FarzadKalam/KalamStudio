@@ -37,6 +37,7 @@ class EngagementInboxTests(unittest.TestCase):
             ENGAGEMENT_INBOX_FILE=root / "engagement/inbox.json",
             ENGAGEMENT_CONFIG_FILE=root / "engagement/config.json",
             ENGAGEMENT_RULES_FILE=root / "engagement/rules.json",
+            ENGAGEMENT_TAGS_FILE=root / "engagement/tags.json",
             ENGAGEMENT_POST_CACHE_FILE=root / "engagement/previews.json",
             ENGAGEMENT_MEDIA_DIR=root / "engagement/media", BOXAPI_WEBHOOK_SECRET="test-secret")
         patch.start()
