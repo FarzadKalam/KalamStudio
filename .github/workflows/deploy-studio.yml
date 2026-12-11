@@ -10,6 +10,14 @@ on:
         description: 'Configure the existing deployed Instagram bridge without rebuilding Studio'
         type: boolean
         default: false
+      replay_instagram_comments:
+        description: 'Replay pending Instagram comments matching the keyword after deployment'
+        type: boolean
+        default: false
+      comment_keyword:
+        description: 'Keyword used for the pending Instagram comment replay'
+        type: string
+        default: 'چناران'
 
 concurrency:
   group: kalam-studio-production
@@ -101,3 +109,19 @@ jobs:
           KALAM_TAZE_INSTAGRAM_URL: ${{ vars.KALAM_TAZE_INSTAGRAM_URL }}
           KALAM_TAZE_INSTAGRAM_TOKEN: ${{ secrets.KALAM_TAZE_INSTAGRAM_TOKEN }}
         run: python3 deploy/configure-instagram-bridge.py
+
+  replay_instagram_comments:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.replay_instagram_comments }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Replay pending Instagram comments
+        env:
+          DEPLOY_HOST: ${{ secrets.KALAM_STUDIO_SSH_HOST }}
+          DEPLOY_PORT: ${{ secrets.KALAM_STUDIO_SSH_PORT || '2244' }}
+          DEPLOY_USER: ${{ secrets.KALAM_STUDIO_SSH_USER || 'root' }}
+          KALAM_STUDIO_SSH_KEY: ${{ secrets.KALAM_STUDIO_SSH_KEY }}
+          COMMENT_KEYWORD: ${{ inputs.comment_keyword }}
+        run: python3 deploy/replay-instagram-comments.py

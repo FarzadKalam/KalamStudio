@@ -8527,6 +8527,12 @@ def engagement_rule_matches(rule: dict, item: dict) -> bool:
         return False
     selected_events = {str(value) for value in rule.get("eventTypes", []) if isinstance(value, str)}
     item_event = str(item.get("eventType") or "")
+    rule_actions = engagement_rule_actions(rule)
+    has_comment_action = any(
+        str(action.get("mode") or "") == "comment_reply"
+        or str(action.get("commentReplyText") or "").strip()
+        for action in rule_actions
+    )
     # Meta sends clicks on Generic Template postback buttons as a separate
     # ``messaging_postbacks`` webhook. In the rule builder these are still a
     # direct-message trigger, so normalize them to the messaging event while
@@ -8537,7 +8543,8 @@ def engagement_rule_matches(rule: dict, item: dict) -> bool:
     # event choice, so normalize that choice here rather than making a valid
     # rule silently miss every provider event.
     is_story_reply = str(item.get("mediaType") or "").lower() == "story_reply"
-    if selected_events and normalized_event not in selected_events and item_event not in selected_events and not (is_story_reply and "story_reply" in selected_events):
+    comment_action_match = engagement_is_comment(item) and has_comment_action and "comment" not in selected_events
+    if selected_events and normalized_event not in selected_events and item_event not in selected_events and not (is_story_reply and "story_reply" in selected_events) and not comment_action_match:
         return False
     scope = rule.get("scope") if isinstance(rule.get("scope"), dict) else {}
     if scope.get("kind") == "story" and (not engagement_account_ids_match(scope.get("accountId"), item.get("accountId")) or str(scope.get("mediaId") or "") != str(item.get("mediaId") or "")):

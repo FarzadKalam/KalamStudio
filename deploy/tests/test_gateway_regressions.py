@@ -171,6 +171,17 @@ class GatewayRegressionTests(unittest.TestCase):
         item = {"accountId": "other-connection:account", "eventType": "messaging_postbacks", "text": "قیمت"}
         self.assertTrue(gateway.engagement_rule_matches(rule, item))
 
+    def test_comment_action_keeps_matching_comments_when_event_type_was_legacy_dm(self) -> None:
+        rule = {
+            "enabled": True,
+            "accountIds": ["connection:account"],
+            "eventTypes": ["messaging"],
+            "match": {"mode": "contains", "terms": ["چناران"]},
+            "actions": [{"mode": "comment_reply", "text": "پاسخ عمومی", "dmText": "پیام خصوصی"}],
+        }
+        item = {"accountId": "other-connection:account", "eventType": "comment", "text": "خبر چناران"}
+        self.assertTrue(gateway.engagement_rule_matches(rule, item))
+
     def test_showcase_payload_keeps_every_card_and_ignores_an_unfinished_link(self) -> None:
         cards = [
             {

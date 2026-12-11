@@ -16529,9 +16529,7 @@ function App() {
                       const nextEvents = Array.from(event.target.selectedOptions).map((item) => item.value);
                       const isComment = nextEvents.includes("comment");
                       const currentActions = editingEngagementRule.actions?.length ? editingEngagementRule.actions : [editingEngagementRule.action];
-                      const sanitizedActions = isComment
-                        ? currentActions
-                        : currentActions.map((item) => item.mode === "comment_reply" ? { ...item, mode: "auto_reply" } : item);
+                       const sanitizedActions = currentActions;
                       setEditingEngagementRule({
                         ...editingEngagementRule,
                         eventTypes: nextEvents,
@@ -16636,7 +16634,7 @@ function App() {
                 <section className="rule-action-sequence">
                   {(editingEngagementRule.actions?.length ? editingEngagementRule.actions : [editingEngagementRule.action]).map((action, actionIndex) => {
                     const actions = editingEngagementRule.actions?.length ? editingEngagementRule.actions : [editingEngagementRule.action];
-                    const isCommentRule = editingEngagementRule.eventTypes.includes("comment") || editingEngagementRule.scope?.kind === "post";
+                     const isCommentRule = editingEngagementRule.eventTypes.includes("comment") || editingEngagementRule.scope?.kind === "post" || actions.some((item) => item.mode === "comment_reply" || Boolean(item.commentReplyText?.trim()));
                     const canPickCommentReply = isCommentRule && (actionIndex === 0 || action.mode === "comment_reply");
                     const updateAction = (patch: Partial<typeof action>) => {
                       const next = actions.map((entry, index) => index === actionIndex ? { ...entry, ...patch } : entry);
