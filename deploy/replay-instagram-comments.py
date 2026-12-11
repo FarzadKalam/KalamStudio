@@ -28,12 +28,14 @@ rules = module.engagement_load(module.ENGAGEMENT_RULES_FILE, [])
 rules = [rule for rule in rules if isinstance(rule, dict) and rule.get('enabled')]
 entries = module.engagement_load(module.ENGAGEMENT_INBOX_FILE, [])
 records = {str(item.get('eventId')): item for item in entries if isinstance(item, dict) and item.get('eventId')}
+keyword_comments = []
 candidates = []
 for item in records.values():
     if not module.engagement_is_comment(item) or item.get('direction') == 'outgoing':
         continue
     if keyword and keyword not in str(item.get('text') or '').casefold():
         continue
+    keyword_comments.append(item)
     if str(item.get('status') or '') not in {'new', 'auto_reply_failed', 'auto_reply_processing'}:
         continue
     if not any(module.engagement_rule_matches(rule, item) for rule in rules):
@@ -41,7 +43,15 @@ for item in records.values():
     candidates.append(item)
 candidates = sorted(candidates, key=lambda item: (int(item.get('receivedAt') or 0), str(item.get('eventId') or '')))[:limit]
 config = module.engagement_config()
-result = {'matched': len(candidates), 'claimed': 0, 'sent': 0, 'failed': 0, 'errors': []}
+result = {
+    'matched': len(candidates),
+    'keywordComments': len(keyword_comments),
+    'activeRules': [
+        {'ruleId': str(rule.get('ruleId') or ''), 'name': str(rule.get('name') or ''), 'eventTypes': rule.get('eventTypes', []), 'match': (rule.get('match') or {}).get('terms', [])}
+        for rule in rules
+    ],
+    'claimed': 0, 'sent': 0, 'failed': 0, 'errors': [],
+}
 for item in candidates:
     event_id = str(item.get('eventId') or '')
     try:
